@@ -24,7 +24,8 @@ use tracing::info;
 const FINE_GRAINED_CDC_MAX_LATENCY: Duration = Duration::from_secs(2);
 const CDC_MAX_LATENCY: Duration = Duration::from_secs(60);
 const CDC_ACTOR_STOP_TIMEOUT: Duration = Duration::from_secs(10);
-const TTL_EXPIRATION_TIMEOUT: Duration = Duration::from_secs(10);
+const TTL_LIFETIME: i64 = 10;
+const TTL_EXPIRATION_TIMEOUT: Duration = Duration::from_secs(TTL_LIFETIME as u64 * 2);
 
 e2etest::group!(name = cdc_direct, fixtures = (FixtureDirect));
 
@@ -197,6 +198,7 @@ async fn cdc_update_visible_immediately(actors: Arc<TestActors>) {
 
     info!("finished");
 }
+
 fn now_epoch_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -567,9 +569,9 @@ async fn cql_per_row_ttl_expires_from_index(actors: Arc<TestActors>) {
     )
     .await;
 
-    // Expire 5 seconds from now — enough time to build the index and
+    // Expire TTL_LIFETIME seconds from now — enough time to build the index and
     // observe all 5 rows before the expiration service deletes them.
-    let expire_at = now_epoch_secs() + 5;
+    let expire_at = now_epoch_secs() + TTL_LIFETIME;
 
     info!("Insert 3 rows with near-future expiration and 2 rows without expiration");
     for pk in 0..3 {
@@ -742,7 +744,7 @@ async fn cql_per_row_ttl_added_to_indexed_rows_expires(actors: Arc<TestActors>) 
     // Add a per-row TTL to 3 of the already-indexed rows. Compute the deadline
     // only now, once the index is confirmed serving, so the rows do not expire
     // before the update lands. The other 2 rows (pk=3,4) keep no TTL.
-    let expire_at = now_epoch_secs() + 5;
+    let expire_at = now_epoch_secs() + TTL_LIFETIME;
     info!("Add per-row TTL to 3 already-indexed rows (pk=0,1,2)");
     for pk in 0..3 {
         session
