@@ -16,12 +16,145 @@ use secrecy::ExposeSecret;
 use std::net::SocketAddr;
 use std::net::ToSocketAddrs;
 use std::num::NonZeroUsize;
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
 const DEFAULT_TLS_FILE_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 const TLS_FILE_CHECK_INTERVAL_ENV: &str = "VECTOR_STORE_TLS_FILE_CHECK_INTERVAL";
+
+/// Which value wins when the `.env` file sets a variable that is already set in the process
+/// environment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DotenvPrecedence {
+    /// The process environment wins: the `.env` file only fills in unset variables. Used at
+    /// startup.
+    ProcessEnvironment,
+    /// The `.env` file wins over the process environment. Used on a SIGHUP reload, so that
+    /// edits to the file take effect.
+    DotenvFile,
+}
+
+/// What loading the `.env` file came to. It is a value, not a log line written right away, because
+/// at startup the file is loaded before logging is set up: the file can configure logging itself.
+#[must_use = "the outcome of loading the .env file should be logged"]
+#[derive(Debug)]
+pub struct DotenvLoad(DotenvOutcome);
+
+#[derive(Debug)]
+enum DotenvOutcome {
+    NoWorkingDirectory(std::io::Error),
+    NotFound {
+        dir: PathBuf,
+    },
+    SearchFailed {
+        path: PathBuf,
+        error: std::io::Error,
+    },
+    Found {
+        path: PathBuf,
+        precedence: DotenvPrecedence,
+        result: dotenvy::Result<()>,
+    },
+}
+
+/// Loads the `.env` file from the working directory or the nearest of its parents. Logs nothing:
+/// call [`DotenvLoad::log`] on the result once logging is set up.
+pub fn load_dotenv(precedence: DotenvPrecedence) -> DotenvLoad {
+    match std::env::current_dir() {
+        Ok(dir) => load_dotenv_from(&dir, precedence),
+        Err(error) => DotenvLoad(DotenvOutcome::NoWorkingDirectory(error)),
+    }
+}
+
+fn load_dotenv_from(dir: &Path, precedence: DotenvPrecedence) -> DotenvLoad {
+    let path = match find_dotenv_file(dir) {
+        Ok(Some(path)) => path,
+        Ok(None) => {
+            return DotenvLoad(DotenvOutcome::NotFound {
+                dir: dir.to_path_buf(),
+            });
+        }
+        Err((path, error)) => return DotenvLoad(DotenvOutcome::SearchFailed { path, error }),
+    };
+    let result = match precedence {
+        DotenvPrecedence::ProcessEnvironment => dotenvy::from_path(&path),
+        DotenvPrecedence::DotenvFile => dotenvy::from_path_override(&path),
+    };
+    DotenvLoad(DotenvOutcome::Found {
+        path,
+        precedence,
+        result,
+    })
+}
+
+/// Finds the `.env` file the way dotenvy does: in `dir` or the nearest of its parents, skipping
+/// entries that are not files. The file is resolved here, not by dotenvy, because dotenvy does
+/// not return its path when loading it fails part way, after some variables were already set.
+/// An error comes with the path that could not be read.
+fn find_dotenv_file(dir: &Path) -> Result<Option<PathBuf>, (PathBuf, std::io::Error)> {
+    for dir in dir.ancestors() {
+        let candidate = dir.join(".env");
+        match std::fs::metadata(&candidate) {
+            Ok(metadata) if metadata.is_file() => return Ok(Some(candidate)),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err((candidate, err)),
+        }
+    }
+    Ok(None)
+}
+
+impl DotenvLoad {
+    /// Logs which `.env` file was loaded, or why none was.
+    ///
+    /// Variables loaded from the `.env` file are set after exec, so they do not show up in
+    /// `/proc/<pid>/environ`; this log is the only record of where the configuration came from.
+    pub fn log(&self) {
+        match &self.0 {
+            DotenvOutcome::NoWorkingDirectory(error) => tracing::warn!(
+                "Failed to look for a .env file, cannot read the working directory: {error}"
+            ),
+            DotenvOutcome::NotFound { dir } => {
+                tracing::info!("No .env file found in {dir:?} or its parent directories")
+            }
+            DotenvOutcome::SearchFailed { path, error } => {
+                tracing::warn!("Failed to look for a .env file, cannot read {path:?}: {error}")
+            }
+            DotenvOutcome::Found {
+                path,
+                precedence,
+                result: Ok(()),
+            } => match precedence {
+                DotenvPrecedence::ProcessEnvironment => tracing::info!(
+                    "Loaded .env file {path:?}; variables already set in the process environment \
+                     take precedence over it"
+                ),
+                // Loading the file only sets variables, it never unsets one.
+                DotenvPrecedence::DotenvFile => tracing::info!(
+                    "Loaded .env file {path:?}; the variables it sets override the process \
+                     environment, and a variable removed from the file keeps its previous value"
+                ),
+            },
+            // The error's own message quotes the offending line, which may hold a secret.
+            DotenvOutcome::Found {
+                path,
+                result: Err(dotenvy::Error::LineParse(_, index)),
+                ..
+            } => tracing::warn!(
+                "Failed to parse .env file {path:?} at byte offset {index} of a line; variables \
+                 set before that line were loaded"
+            ),
+            DotenvOutcome::Found {
+                path,
+                result: Err(error),
+                ..
+            } => tracing::warn!("Failed to load .env file {path:?}: {error}"),
+        }
+    }
+}
 
 fn tls_file_check_interval(env: &impl Fn(&str) -> anyhow::Result<String>) -> Duration {
     match env(TLS_FILE_CHECK_INTERVAL_ENV) {
@@ -271,9 +404,7 @@ impl ConfigManager {
                     tracing::info!("Received SIGHUP signal, reloading configuration...");
 
                     // Re-read the .env file to pick up any changes
-                    if let Err(e) = dotenvy::from_filename_override(".env") {
-                        tracing::debug!("No .env file found or error reading it: {}", e);
-                    }
+                    load_dotenv(DotenvPrecedence::DotenvFile).log();
 
                     match self.reload_config(&env).await {
                         Ok(()) => {
@@ -609,6 +740,191 @@ mod tests {
 
     fn path(file: &NamedTempFile) -> String {
         file.path().to_str().unwrap().into()
+    }
+
+    fn found(precedence: DotenvPrecedence, result: dotenvy::Result<()>) -> DotenvLoad {
+        DotenvLoad(DotenvOutcome::Found {
+            path: "/opt/vector-store/.env".into(),
+            precedence,
+            result,
+        })
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn dotenv_logs_loaded_file_at_startup() {
+        found(DotenvPrecedence::ProcessEnvironment, Ok(())).log();
+
+        assert!(logs_contain(
+            "Loaded .env file \"/opt/vector-store/.env\"; variables already set in the process \
+             environment take precedence over it"
+        ));
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn dotenv_logs_loaded_file_on_reload() {
+        found(DotenvPrecedence::DotenvFile, Ok(())).log();
+
+        assert!(logs_contain(
+            "Loaded .env file \"/opt/vector-store/.env\"; the variables it sets override the \
+             process environment, and a variable removed from the file keeps its previous value"
+        ));
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn dotenv_parse_error_names_the_file_but_not_the_line() {
+        let line = "VECTOR_STORE_SECRET='leaked-secret".to_string();
+
+        found(
+            DotenvPrecedence::DotenvFile,
+            Err(dotenvy::Error::LineParse(line, 20)),
+        )
+        .log();
+
+        assert!(logs_contain(
+            "Failed to parse .env file \"/opt/vector-store/.env\" at byte offset 20 of a line"
+        ));
+        assert!(!logs_contain("leaked-secret"));
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn dotenv_logs_other_errors_with_the_file() {
+        let denied = dotenvy::Error::Io(std::io::ErrorKind::PermissionDenied.into());
+
+        found(DotenvPrecedence::ProcessEnvironment, Err(denied)).log();
+
+        assert!(logs_contain(
+            "Failed to load .env file \"/opt/vector-store/.env\": permission denied"
+        ));
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn dotenv_logs_the_directory_searched_when_no_file_is_found() {
+        DotenvLoad(DotenvOutcome::NotFound {
+            dir: "/opt/vector-store".into(),
+        })
+        .log();
+
+        assert!(logs_contain(
+            "No .env file found in \"/opt/vector-store\" or its parent directories"
+        ));
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn dotenv_logs_the_path_that_could_not_be_read() {
+        DotenvLoad(DotenvOutcome::SearchFailed {
+            path: "/opt/.env".into(),
+            error: std::io::ErrorKind::PermissionDenied.into(),
+        })
+        .log();
+
+        assert!(logs_contain(
+            "Failed to look for a .env file, cannot read \"/opt/.env\": permission denied"
+        ));
+    }
+
+    /// Writes a `.env` file that sets `variable` to `value`, in a new directory.
+    fn dotenv_dir(variable: &str, value: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), format!("{variable}={value}\n")).unwrap();
+        dir
+    }
+
+    fn loaded(load: DotenvLoad) -> bool {
+        matches!(load.0, DotenvOutcome::Found { result: Ok(()), .. })
+    }
+
+    #[test]
+    fn load_dotenv_keeps_a_variable_that_is_already_set_at_startup() {
+        // Tests share the process environment, so this variable belongs to this test alone.
+        const VARIABLE: &str = "VECTOR_STORE_TEST_DOTENV_AT_STARTUP";
+        let first = dotenv_dir(VARIABLE, "first");
+        let second = dotenv_dir(VARIABLE, "second");
+        assert!(loaded(load_dotenv_from(
+            first.path(),
+            DotenvPrecedence::ProcessEnvironment
+        )));
+
+        let load = load_dotenv_from(second.path(), DotenvPrecedence::ProcessEnvironment);
+
+        assert!(loaded(load));
+        assert_eq!(std::env::var(VARIABLE).unwrap(), "first");
+    }
+
+    #[test]
+    fn load_dotenv_overrides_a_variable_that_is_already_set_on_reload() {
+        // Tests share the process environment, so this variable belongs to this test alone.
+        const VARIABLE: &str = "VECTOR_STORE_TEST_DOTENV_ON_RELOAD";
+        let first = dotenv_dir(VARIABLE, "first");
+        let second = dotenv_dir(VARIABLE, "second");
+        assert!(loaded(load_dotenv_from(
+            first.path(),
+            DotenvPrecedence::ProcessEnvironment
+        )));
+
+        let load = load_dotenv_from(second.path(), DotenvPrecedence::DotenvFile);
+
+        assert!(loaded(load));
+        assert_eq!(std::env::var(VARIABLE).unwrap(), "second");
+    }
+
+    #[test]
+    fn load_dotenv_reports_the_file_it_failed_to_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".env");
+        std::fs::write(&path, "not a variable assignment\n").unwrap();
+
+        let load = load_dotenv_from(dir.path(), DotenvPrecedence::DotenvFile);
+
+        assert!(matches!(
+            load.0,
+            DotenvOutcome::Found {
+                path: found,
+                result: Err(dotenvy::Error::LineParse(..)),
+                ..
+            } if found == path
+        ));
+    }
+
+    #[test]
+    fn find_dotenv_file_takes_the_nearest_file_in_a_parent_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("parent");
+        let cwd = parent.join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(root.path().join(".env"), "").unwrap();
+        std::fs::write(parent.join(".env"), "").unwrap();
+
+        assert_eq!(find_dotenv_file(&cwd).unwrap(), Some(parent.join(".env")));
+    }
+
+    #[test]
+    fn find_dotenv_file_skips_a_directory_named_dotenv() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir_all(cwd.join(".env")).unwrap();
+        std::fs::write(root.path().join(".env"), "").unwrap();
+
+        assert_eq!(
+            find_dotenv_file(&cwd).unwrap(),
+            Some(root.path().join(".env"))
+        );
+    }
+
+    #[test]
+    fn find_dotenv_file_names_the_path_it_could_not_read() {
+        let root = tempfile::tempdir().unwrap();
+        let not_a_directory = root.path().join("file");
+        std::fs::write(&not_a_directory, "").unwrap();
+
+        let (path, _error) = find_dotenv_file(&not_a_directory).unwrap_err();
+
+        assert_eq!(path, not_a_directory.join(".env"));
     }
 
     #[tokio::test]
