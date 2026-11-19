@@ -179,30 +179,36 @@ impl ConfigManager {
         Ok(())
     }
 
-    async fn send_config(&self, config: Config) {
-        match derive_http_config(&config).await {
+    /// Returns `false` if an HTTP server config could not be derived and the previous one is kept.
+    async fn send_config(&self, config: Config) -> bool {
+        let http_derived = match derive_http_config(&config).await {
             Ok(http) => {
                 self.http_config_tx.send(Some(Arc::new(http))).ok();
+                true
             }
             Err(e) => {
                 tracing::error!(
                     "Failed to derive HTTP server config: {e}. \
                      Keeping previous HTTP server config to avoid TLS downgrade"
                 );
+                false
             }
-        }
-        match derive_mtls_http_config(&config).await {
+        };
+        let mtls_http_derived = match derive_mtls_http_config(&config).await {
             Ok(mtls_http) => {
                 self.mtls_http_config_tx.send(mtls_http.map(Arc::new)).ok();
+                true
             }
             Err(e) => {
                 tracing::error!(
                     "Failed to derive mTLS HTTP server config: {e}. \
                      Keeping previous mTLS HTTP server config"
                 );
+                false
             }
-        }
+        };
         self.config_tx.send(Arc::new(config)).ok();
+        http_derived && mtls_http_derived
     }
 
     /// Check for configuration changes that require a server restart and log warnings.
@@ -264,6 +270,7 @@ impl ConfigManager {
         let initial_config = self.config_tx.borrow().as_ref().clone();
         let mut tls_monitor =
             TlsFilesMonitor::new(&initial_config, tls_file_check_interval(&env)).await;
+        let mut reload_failed = false;
 
         loop {
             tokio::select! {
@@ -287,11 +294,13 @@ impl ConfigManager {
                     tls_monitor.update(&updated_config).await;
                 }
                 _ = tls_monitor.tick() => {
-                    if tls_monitor.has_changes().await {
+                    let changed = tls_monitor.detect_changes().await;
+                    if changed {
                         tracing::info!("TLS certificate file change detected, reloading...");
+                    }
+                    if changed || reload_failed {
                         let config = self.config_tx.borrow().as_ref().clone();
-                        self.send_config(config.clone()).await;
-                        tls_monitor.update(&config).await;
+                        reload_failed = !self.send_config(config).await;
                     }
                 }
                 _ = check_interval.tick() => {
@@ -976,5 +985,25 @@ mod tests {
             tls_file_check_interval(&env),
             DEFAULT_TLS_FILE_CHECK_INTERVAL
         );
+    }
+
+    #[tokio::test]
+    async fn send_config_keeps_http_config_when_tls_files_are_invalid() {
+        let (config_manager, receivers) = ConfigManager::new(Config::default()).await.unwrap();
+        let mut cert = NamedTempFile::new().unwrap();
+        writeln!(cert, "not a certificate").unwrap();
+        let mut key = NamedTempFile::new().unwrap();
+        writeln!(key, "not a key").unwrap();
+        let config = Config {
+            tls_cert_path: Some(cert.path().into()),
+            tls_key_path: Some(key.path().into()),
+            ..Config::default()
+        };
+
+        let reloaded = config_manager.send_config(config).await;
+
+        // The reload fails and the HTTP server keeps its previous config.
+        assert!(!reloaded);
+        assert!(!receivers.http.has_changed().unwrap());
     }
 }
