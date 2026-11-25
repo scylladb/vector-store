@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
  */
 
+mod memory_directory;
+
 use std::collections::BTreeMap;
 use std::collections::btree_map;
 use std::mem;
@@ -251,7 +253,27 @@ impl Index {
         key: &IndexKey,
         worker: async_channel::Sender<Worker>,
     ) -> anyhow::Result<Self> {
-        let index = tantivy::Index::create_in_ram(schema.clone());
+        Self::with_directory(
+            memory_directory::MemoryDirectory::default(),
+            schema,
+            tokenizer_name,
+            tokenizer,
+            key,
+            worker,
+        )
+    }
+
+    fn with_directory(
+        directory: memory_directory::MemoryDirectory,
+        schema: Schema,
+        tokenizer_name: &str,
+        tokenizer: TextAnalyzer,
+        key: &IndexKey,
+        worker: async_channel::Sender<Worker>,
+    ) -> anyhow::Result<Self> {
+        let index =
+            tantivy::Index::create(directory, schema.clone(), tantivy::IndexSettings::default())
+                .map_err(|e| anyhow!("tantivy: failed to create index: {e}"))?;
         index.tokenizers().register(tokenizer_name, tokenizer);
         let reader = Reader::new(&index, key, worker)?;
         let writer = RwLock::new(Writer::new(&index)?);
