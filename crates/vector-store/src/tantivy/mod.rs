@@ -54,11 +54,13 @@ use crate::worker::WorkerExt;
 pub(crate) const COMMIT_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const MAX_UNCOMMITTED_THRESHOLD: usize = 10_000;
 
+const MAX_INDEXING_THREADS: usize = 8;
+
 /// Indexing threads shared by the writers of all the indexes, one per worker.
-/// A writer holds one while it lives, so they cap the writers alive at once.
+/// A writer holds at least one while it lives, so they cap the writers alive at once.
 struct IndexingThreads {
     pool: Semaphore,
-    // The write sessions waiting for the thread of a writer.
+    // The write sessions waiting for the first thread of a writer.
     waiting: AtomicUsize,
 }
 
@@ -71,7 +73,7 @@ fn indexing_threads() -> &'static IndexingThreads {
 }
 
 impl IndexingThreads {
-    /// Waits for the thread of a writer.
+    /// Waits for the first thread of a writer.
     async fn acquire(&self) -> SemaphorePermit<'_> {
         struct Waiting<'a>(&'a AtomicUsize);
 
@@ -509,9 +511,9 @@ async fn write_session(
     let threads = indexing_threads();
 
     loop {
-        // The indexing thread of the writer, held from before the writer is created until after
+        // The indexing threads of the writer, held from before the writer is created until after
         // it is dropped.
-        let thread = tokio::select! {
+        let mut thread = tokio::select! {
             biased;
             _ = index.handle.closed() => {
                 index.session.lock().unwrap().state = WriteSessionState::Idle;
@@ -519,6 +521,17 @@ async fn write_session(
             }
             thread = threads.acquire() => thread,
         };
+        let hot = index.session.lock().unwrap().mutations.len() >= commit_threshold;
+        if hot {
+            let wanted =
+                (MAX_INDEXING_THREADS - 1).min(threads.pool.available_permits().div_ceil(2));
+            let extra = (1..=wanted)
+                .rev()
+                .find_map(|wanted| threads.pool.try_acquire_many(wanted as u32).ok());
+            if let Some(extra) = extra {
+                thread.merge(extra);
+            }
+        }
         let mut writer = match Writer::new(&index.index, thread.num_permits()) {
             Ok(writer) => writer,
             Err(err) => {
