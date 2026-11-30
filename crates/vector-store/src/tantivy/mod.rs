@@ -55,12 +55,15 @@ use crate::worker::WorkerExt;
 pub(crate) const COMMIT_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const MAX_UNCOMMITTED_THRESHOLD: usize = 10_000;
 
+// The most indexing threads one writer takes beyond its first one.
+const MAX_EXTRA_INDEXING_THREADS: usize = 7;
+
 /// The indexing threads of all the writers: as many as the service has workers, whatever
-/// the number of indexes. A writer has one while it lives, so they also cap the writers
-/// alive at once.
+/// the number of indexes. A writer holds at least one while it lives, so they also cap
+/// the writers alive at once.
 struct IndexingThreads {
     pool: Semaphore,
-    // The write sessions waiting for the thread of a writer.
+    // The write sessions waiting for the first thread of a writer.
     waiting: AtomicUsize,
 }
 
@@ -73,7 +76,7 @@ fn indexing_threads() -> &'static IndexingThreads {
 }
 
 impl IndexingThreads {
-    /// Waits for the thread of a writer.
+    /// Waits for the first thread of a writer.
     async fn acquire(&self) -> Result<SemaphorePermit<'_>, AcquireError> {
         struct Waiting<'a>(&'a AtomicUsize);
 
@@ -97,18 +100,36 @@ impl IndexingThreads {
     }
 }
 
+/// A writer with the extra indexing threads it holds until it is dropped.
 struct Writer {
     writer: IndexWriter,
     // Handed to the reader on commit, which holds them until the documents are searchable.
     uncommitted_docs_in_progress_guards: Vec<AsyncInProgress>,
+    _extra_threads: Option<SemaphorePermit<'static>>,
 }
 
 impl Writer {
-    /// Its session holds its indexing thread.
-    fn new(index: &tantivy::Index) -> anyhow::Result<Self> {
+    /// Its session holds its first indexing thread. A writer that starts with a full buffer
+    /// takes extra ones, as its index is being built: up to half of those left, so that the next
+    /// writers get some too.
+    fn new(index: &tantivy::Index, hot: bool) -> anyhow::Result<Self> {
+        let threads = indexing_threads();
+        let wanted = if hot {
+            let available = threads.pool.available_permits();
+            MAX_EXTRA_INDEXING_THREADS.min(available.div_ceil(2))
+        } else {
+            0
+        };
+        let extra_threads = (1..=wanted)
+            .rev()
+            .find_map(|wanted| threads.pool.try_acquire_many(wanted as u32).ok());
+        let extra = extra_threads
+            .as_ref()
+            .map_or(0, SemaphorePermit::num_permits);
+        let merge_threads = if extra >= 3 { 2 } else { 1 };
         let options = IndexWriterOptions::builder()
-            .num_worker_threads(1)
-            .num_merge_threads(1)
+            .num_worker_threads(1 + extra)
+            .num_merge_threads(merge_threads)
             .build();
         let writer = index
             .writer_with_options(options)
@@ -116,6 +137,7 @@ impl Writer {
         Ok(Self {
             writer,
             uncommitted_docs_in_progress_guards: Vec::new(),
+            _extra_threads: extra_threads,
         })
     }
 
@@ -513,12 +535,14 @@ async fn write_session(
     };
     let threads = indexing_threads();
     loop {
-        // The indexing thread of the writer, held from before the writer is created until after
-        // it is dropped.
+        // The first indexing thread of the writer, held from before the writer is created
+        // until after it is dropped.
         let _thread = threads.acquire().await;
+        // A writer created for a full buffer is taken as one of an index being built.
+        let hot = index.session.lock().unwrap().mutations.len() >= commit_threshold;
         let created = tokio::task::spawn_blocking({
             let index = Arc::clone(&index);
-            move || Writer::new(&index.index)
+            move || Writer::new(&index.index, hot)
         });
         let mut writer = match created.await.unwrap_or_else(|err| Err(err.into())) {
             Ok(writer) => writer,
