@@ -41,6 +41,7 @@ use tokio::sync::watch;
 use tracing::error;
 
 use crate::AsyncInProgress;
+use crate::Config;
 use crate::IndexKey;
 use crate::memory::Allocate;
 use crate::memory::Memory;
@@ -55,24 +56,40 @@ use crate::worker::WorkerExt;
 pub(crate) const COMMIT_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const MAX_UNCOMMITTED_THRESHOLD: usize = 10_000;
 
-// The most indexing threads one writer takes beyond its first one.
-const MAX_EXTRA_INDEXING_THREADS: usize = 7;
+// The most indexing threads one writer has, unless configured.
+const DEFAULT_INDEXING_THREADS_PER_INDEX: usize = 8;
 
 /// The indexing threads of all the writers: as many as the service has workers, whatever
 /// the number of indexes. A writer holds at least one while it lives, so they also cap
 /// the writers alive at once.
 struct IndexingThreads {
     pool: Semaphore,
+    // The most a writer holds beyond its first one.
+    extra_per_index: usize,
     // The write sessions waiting for the first thread of a writer.
     waiting: AtomicUsize,
 }
 
-fn indexing_threads() -> &'static IndexingThreads {
-    static THREADS: OnceLock<IndexingThreads> = OnceLock::new();
-    THREADS.get_or_init(|| IndexingThreads {
+static INDEXING_THREADS: OnceLock<IndexingThreads> = OnceLock::new();
+
+fn indexing_threads_or(per_index: Option<usize>) -> &'static IndexingThreads {
+    INDEXING_THREADS.get_or_init(|| IndexingThreads {
         pool: Semaphore::new(perf::num_workers().into()),
+        extra_per_index: per_index
+            .unwrap_or(DEFAULT_INDEXING_THREADS_PER_INDEX)
+            .saturating_sub(1),
         waiting: AtomicUsize::new(0),
     })
+}
+
+fn indexing_threads() -> &'static IndexingThreads {
+    indexing_threads_or(None)
+}
+
+/// Takes the limit of the indexing threads of one index from the configuration. It must run
+/// on the runtime of the service, before the first index is created.
+pub(crate) fn configure(config: &Config) {
+    indexing_threads_or(config.tantivy_indexing_threads_per_index);
 }
 
 impl IndexingThreads {
@@ -116,7 +133,7 @@ impl Writer {
         let threads = indexing_threads();
         let wanted = if hot {
             let available = threads.pool.available_permits();
-            MAX_EXTRA_INDEXING_THREADS.min(available.div_ceil(2))
+            threads.extra_per_index.min(available.div_ceil(2))
         } else {
             0
         };
