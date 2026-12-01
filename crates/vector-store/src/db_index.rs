@@ -770,7 +770,11 @@ async fn scan_ranges(
                     #[cfg(any(test, feature = "test-utils"))]
                     let db_driver = db_driver.clone();
                     async move {
-                        let shipping_label = ShippingLabel::fullscan(tx_in_progress_guard);
+                        let shipping_label = ShippingLabel::fullscan(
+                            row.primary_key.clone(),
+                            row.operation.timestamp(),
+                            tx_in_progress_guard,
+                        );
 
                         #[cfg(any(test, feature = "test-utils"))]
                         let shipping_label = shipping_label.pipe(|shipping_label| {

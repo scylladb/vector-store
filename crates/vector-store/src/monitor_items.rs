@@ -585,13 +585,14 @@ mod tests {
                     is_update: false,
                 }])
             });
+        let timestamp = values.first().timestamp();
         tx_db_rows
             .send((
                 DbIndexedRow {
-                    primary_key,
+                    primary_key: primary_key.clone(),
                     operation: DbIndexedOperation::Upsert(values),
                 },
-                ShippingLabel::fullscan(tx_progress),
+                ShippingLabel::fullscan(primary_key, timestamp, tx_progress),
             ))
             .await
             .unwrap();
@@ -660,10 +661,11 @@ mod tests {
         tx_db_rows
             .send((
                 DbIndexedRow {
-                    primary_key,
+                    primary_key: primary_key.clone(),
                     operation: DbIndexedOperation::Upsert(values),
                 },
                 ShippingLabel::cdc(
+                    primary_key,
                     metrics.indexing_lag.with_label_values(&["vector", "store"]),
                     Timestamp::now(),
                 ),

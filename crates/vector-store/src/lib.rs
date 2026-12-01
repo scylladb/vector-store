@@ -976,6 +976,15 @@ enum DbIndexedOperation {
     Delete(Timestamp),
 }
 
+impl DbIndexedOperation {
+    fn timestamp(&self) -> Timestamp {
+        match self {
+            Self::Upsert(values) => values.first().timestamp(),
+            Self::Delete(timestamp) => *timestamp,
+        }
+    }
+}
+
 /// A row read from a CDC row or full scan, containing the primary key and the operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DbIndexedRow {

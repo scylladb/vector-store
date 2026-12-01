@@ -448,10 +448,14 @@ async fn refresh_index(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PrimaryKey;
+    use crate::ShippingLabel;
+    use crate::Timestamp;
     use crate::db_cdc::READER_FINE;
     use crate::db_cdc::READER_WIDE;
     use prometheus::Encoder;
     use prometheus::TextEncoder;
+    use scylla::value::CqlValue;
     use std::collections::BTreeSet;
 
     fn index_key(index_name: &str) -> IndexKey {
@@ -628,16 +632,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn indexing_lag_is_observed_and_exported() {
-        use crate::ShippingLabel;
-        use crate::Timestamp;
-
+    #[tokio::test]
+    async fn indexing_lag_is_observed_and_exported() {
         let metrics = Metrics::new();
 
         // Create and immediately drop a Cdc marker to trigger observation.
+        let primary_key = PrimaryKey::from([CqlValue::Int(1)]);
         let histogram = metrics.indexing_lag.with_label_values(&["ks", "idx"]);
-        drop(ShippingLabel::cdc(histogram.clone(), Timestamp::MIN));
+        drop(ShippingLabel::cdc(
+            primary_key,
+            histogram.clone(),
+            Timestamp::MIN,
+        ));
 
         assert_eq!(histogram.get_sample_count(), 1);
         assert!(histogram.get_sample_sum() > 0.0);

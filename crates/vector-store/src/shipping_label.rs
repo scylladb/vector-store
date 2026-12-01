@@ -49,13 +49,16 @@ impl RetrySender {
 
 #[derive(Debug)]
 struct InfoFullscan {
+    primary_key: PrimaryKey,
+    timestamp: Timestamp,
     _guard: mpsc::Sender<()>,
 }
 
 #[derive(Debug)]
 struct InfoCdc {
-    histogram: Histogram,
+    primary_key: PrimaryKey,
     timestamp: Timestamp,
+    histogram: Histogram,
 }
 
 impl Drop for InfoCdc {
@@ -118,22 +121,35 @@ impl ShippingLabel {
         }))
     }
 
-    pub(crate) fn fullscan(_guard: mpsc::Sender<()>) -> Self {
+    pub(crate) fn fullscan(
+        primary_key: PrimaryKey,
+        timestamp: Timestamp,
+        _guard: mpsc::Sender<()>,
+    ) -> Self {
         Self(Box::new(State {
             dirty: None,
-            info: Info::Fullscan(InfoFullscan { _guard }),
+            info: Info::Fullscan(InfoFullscan {
+                primary_key,
+                timestamp,
+                _guard,
+            }),
             applied: None,
             #[cfg(any(test, feature = "test-utils"))]
             in_progress_guard: None,
         }))
     }
 
-    pub(crate) fn cdc(histogram: Histogram, timestamp: Timestamp) -> Self {
+    pub(crate) fn cdc(
+        primary_key: PrimaryKey,
+        histogram: Histogram,
+        timestamp: Timestamp,
+    ) -> Self {
         Self(Box::new(State {
             dirty: None,
             info: Info::Cdc(InfoCdc {
-                histogram,
+                primary_key,
                 timestamp,
+                histogram,
             }),
             applied: None,
             #[cfg(any(test, feature = "test-utils"))]
@@ -190,15 +206,15 @@ impl ShippingLabel {
     pub(crate) fn primary_key(&self) -> Option<PrimaryKey> {
         match &self.0.info {
             Info::Empty => None,
-            Info::Fullscan(_) => None,
-            Info::Cdc(_) => None,
+            Info::Fullscan(info) => Some(info.primary_key.clone()),
+            Info::Cdc(info) => Some(info.primary_key.clone()),
         }
     }
 
     pub(crate) fn timestamp(&self) -> Option<Timestamp> {
         match &self.0.info {
             Info::Empty => None,
-            Info::Fullscan(_) => None,
+            Info::Fullscan(info) => Some(info.timestamp),
             Info::Cdc(info) => Some(info.timestamp),
         }
     }

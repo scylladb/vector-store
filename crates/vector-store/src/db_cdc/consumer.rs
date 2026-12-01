@@ -71,6 +71,7 @@ impl<T: DbDriver> CdcConsumerData<T> {
             .await?;
 
         let shipping_label = ShippingLabel::cdc(
+            primary_key.clone(),
             self.metrics.indexing_lag.with_label_values(&[
                 self.index_key.keyspace().as_ref(),
                 self.index_key.index().as_ref(),
@@ -170,11 +171,13 @@ impl<T: DbDriver> CdcConsumer<T> {
     }
 
     async fn process_delete(&self) {
+        let primary_key = PrimaryKey::from(self.primary_key.iter().cloned());
         let row = DbIndexedRow {
-            primary_key: self.primary_key.iter().cloned().collect(),
+            primary_key: primary_key.clone(),
             operation: DbIndexedOperation::Delete(self.timestamp),
         };
         let shipping_label = ShippingLabel::cdc(
+            primary_key,
             self.consumer_data.metrics.indexing_lag.with_label_values(&[
                 self.consumer_data.index_key.keyspace().as_ref(),
                 self.consumer_data.index_key.index().as_ref(),
