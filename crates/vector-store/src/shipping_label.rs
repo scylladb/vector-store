@@ -4,10 +4,48 @@
  */
 
 use crate::PrimaryId;
+use crate::PrimaryKey;
 use crate::Timestamp;
 use crate::metrics::DirtyFlag;
 use prometheus::Histogram;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::mpsc;
+
+#[derive(Debug)]
+pub(crate) struct Retry {
+    _permit: OwnedSemaphorePermit,
+    tx: mpsc::WeakUnboundedSender<ShippingLabel>,
+}
+
+impl Retry {
+    pub(crate) fn new(
+        _permit: OwnedSemaphorePermit,
+        tx: mpsc::WeakUnboundedSender<ShippingLabel>,
+    ) -> Self {
+        Self { _permit, tx }
+    }
+}
+
+pub(crate) struct RetrySender(mpsc::WeakUnboundedSender<ShippingLabel>);
+
+impl Retry {
+    pub(crate) fn sender(&self) -> RetrySender {
+        RetrySender(self.tx.clone())
+    }
+}
+
+impl RetrySender {
+    pub(crate) fn send(self, shipping_label: ShippingLabel) {
+        let Some(tx) = self.0.upgrade() else {
+            shipping_label.commit();
+            return;
+        };
+        let Err(shipping_label) = tx.send(shipping_label) else {
+            return;
+        };
+        shipping_label.0.commit();
+    }
+}
 
 #[derive(Debug)]
 struct InfoFullscan {
@@ -59,7 +97,7 @@ impl Drop for Applied {
 pub(crate) struct State {
     // Dropped first: the index is marked dirty before a full scan sees the change applied.
     dirty: Option<DirtyFlag>,
-    _info: Info,
+    info: Info,
     applied: Option<Applied>,
     #[cfg(any(test, feature = "test-utils"))]
     in_progress_guard: Option<mpsc::Sender<()>>,
@@ -74,7 +112,7 @@ impl ShippingLabel {
     pub(crate) fn empty() -> Self {
         Self(Box::new(State {
             dirty: None,
-            _info: Info::Empty,
+            info: Info::Empty,
             applied: None,
             in_progress_guard: None,
         }))
@@ -83,7 +121,7 @@ impl ShippingLabel {
     pub(crate) fn fullscan(_guard: mpsc::Sender<()>) -> Self {
         Self(Box::new(State {
             dirty: None,
-            _info: Info::Fullscan(InfoFullscan { _guard }),
+            info: Info::Fullscan(InfoFullscan { _guard }),
             applied: None,
             #[cfg(any(test, feature = "test-utils"))]
             in_progress_guard: None,
@@ -93,7 +131,7 @@ impl ShippingLabel {
     pub(crate) fn cdc(histogram: Histogram, timestamp: Timestamp) -> Self {
         Self(Box::new(State {
             dirty: None,
-            _info: Info::Cdc(InfoCdc {
+            info: Info::Cdc(InfoCdc {
                 histogram,
                 timestamp,
             }),
@@ -101,6 +139,13 @@ impl ShippingLabel {
             #[cfg(any(test, feature = "test-utils"))]
             in_progress_guard: None,
         }))
+    }
+
+    pub(crate) fn commit(mut self) {
+        // Dropped first: the index is marked dirty before a full scan sees the change applied.
+        self.0.dirty = None;
+
+        self.0.info = Info::Empty;
     }
 
     /// This guard, which also marks its index `dirty` for /metrics when the index drops it, that
@@ -116,7 +161,7 @@ impl ShippingLabel {
     pub(crate) fn marker(&self) -> Self {
         Self(Box::new(State {
             dirty: self.0.dirty.clone(),
-            _info: Info::Empty,
+            info: Info::Empty,
             applied: None,
             #[cfg(any(test, feature = "test-utils"))]
             in_progress_guard: self.0.in_progress_guard.clone(),
@@ -142,19 +187,49 @@ impl ShippingLabel {
         std::mem::replace(self, marker)
     }
 
+    pub(crate) fn primary_key(&self) -> Option<PrimaryKey> {
+        match &self.0.info {
+            Info::Empty => None,
+            Info::Fullscan(_) => None,
+            Info::Cdc(_) => None,
+        }
+    }
+
+    pub(crate) fn timestamp(&self) -> Option<Timestamp> {
+        match &self.0.info {
+            Info::Empty => None,
+            Info::Fullscan(_) => None,
+            Info::Cdc(info) => Some(info.timestamp),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
-        matches!(self.0._info, Info::Empty)
+        matches!(self.0.info, Info::Empty)
     }
 
     #[cfg(test)]
     pub(crate) fn is_fullscan(&self) -> bool {
-        matches!(self.0._info, Info::Fullscan(_))
+        matches!(self.0.info, Info::Fullscan(_))
     }
 
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn with_in_progress_guard(mut self, benches_guard: mpsc::Sender<()>) -> Self {
         self.0.in_progress_guard = Some(benches_guard);
         self
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+
+    pub(crate) async fn mock_retry() -> Retry {
+        let (tx, _) = mpsc::unbounded_channel();
+        let semaphore = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&semaphore).acquire_owned().await.unwrap();
+        Retry::new(permit, tx.downgrade())
     }
 }
