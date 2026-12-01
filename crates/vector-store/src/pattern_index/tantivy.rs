@@ -185,7 +185,9 @@ pub(crate) fn new(
                                 document,
                                 shipping_label,
                             } => {
-                                let document = gram::framed(&config.case_sensitive.fold(document));
+                                let document = Arc::new(gram::framed(
+                                    &config.case_sensitive.fold(&document)
+                                ));
                                 indexes.add_document(primary_id, document, shipping_label).await;
                             }
                             PatternIndex::RemoveDocument {
@@ -207,7 +209,7 @@ pub(crate) fn new(
                                     _ = tx.send(Ok(vec![]));
                                     continue;
                                 };
-                                let pattern = config.case_sensitive.fold(pattern);
+                                let pattern = config.case_sensitive.fold(&pattern);
                                 let table = Arc::clone(&table);
                                 worker
                                     .spawn_blocking(move || {
@@ -317,7 +319,7 @@ mod tests {
             sender
                 .add_document(
                     primary.into(),
-                    content.into(),
+                    Arc::new(content.into()),
                     ShippingLabel::empty().with_in_progress_guard(tx),
                 )
                 .await

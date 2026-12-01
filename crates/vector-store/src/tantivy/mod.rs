@@ -483,7 +483,7 @@ fn add_document(
     writer: &mut Writer,
     schema: &Schema,
     primary_id: PrimaryId,
-    document: String,
+    document: Arc<String>,
     shipping_label: ShippingLabel,
 ) {
     let doc = create_doc(schema, primary_id, &document);
@@ -510,7 +510,7 @@ fn remove_document(
 enum Mutation {
     Add {
         primary_id: PrimaryId,
-        document: String,
+        document: Arc<String>,
         shipping_label: ShippingLabel,
     },
     Remove {
@@ -737,7 +737,7 @@ where
     pub(crate) async fn add_document(
         &mut self,
         primary_id: PrimaryId,
-        document: String,
+        document: Arc<String>,
         shipping_label: ShippingLabel,
     ) {
         if !self.can_allocate_memory() {
@@ -976,7 +976,7 @@ mod tests {
         indexes
             .add_document(
                 1.into(),
-                "first".into(),
+                Arc::new("first".into()),
                 ShippingLabel::empty().with_in_progress_guard(tx),
             )
             .await;
@@ -991,7 +991,7 @@ mod tests {
         indexes
             .add_document(
                 2.into(),
-                "second".into(),
+                Arc::new("second".into()),
                 ShippingLabel::empty().with_in_progress_guard(tx),
             )
             .await;
@@ -1014,7 +1014,7 @@ mod tests {
             for primary in 0..=u64::MAX {
                 busy.add_document(
                     primary.into(),
-                    "text".into(),
+                    Arc::new("text".into()),
                     ShippingLabel::empty().with_in_progress_guard(busy_tx.clone()),
                 )
                 .await;
@@ -1025,7 +1025,7 @@ mod tests {
             other
                 .add_document(
                     0.into(),
-                    "text".into(),
+                    Arc::new("text".into()),
                     ShippingLabel::empty().with_in_progress_guard(tx),
                 )
                 .await;
@@ -1056,7 +1056,7 @@ mod tests {
                 indexes
                     .add_document(
                         primary.into(),
-                        "text".into(),
+                        Arc::new("text".into()),
                         ShippingLabel::empty().with_in_progress_guard(tx.clone()),
                     )
                     .await;

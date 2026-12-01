@@ -49,7 +49,7 @@ pub enum VsIndexModify {
     AddVector {
         partition_id: PartitionId,
         primary_id: PrimaryId,
-        embedding: Vector,
+        embedding: Arc<Vector>,
         shipping_label: ShippingLabel,
     },
     RemoveVector {
@@ -95,7 +95,7 @@ pub(crate) trait VsIndexModifyExt {
         &self,
         partition_id: PartitionId,
         primary_id: PrimaryId,
-        embedding: Vector,
+        embedding: Arc<Vector>,
         shipping_label: ShippingLabel,
     ) -> anyhow::Result<()>;
     async fn remove_vector(
@@ -138,7 +138,7 @@ impl VsIndexModifyExt for mpsc::Sender<VsIndexModify> {
         &self,
         partition_id: PartitionId,
         primary_id: PrimaryId,
-        embedding: Vector,
+        embedding: Arc<Vector>,
         shipping_label: ShippingLabel,
     ) -> anyhow::Result<()> {
         Ok(self

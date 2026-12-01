@@ -436,7 +436,7 @@ async fn add_vector<B: DiskannBackend>(
     partition: &Partition<B>,
     size: &AtomicUsize,
     primary_id: PrimaryId,
-    embedding: Vector,
+    embedding: Arc<Vector>,
 ) {
     if let Err(err) = partition
         .index
@@ -746,8 +746,8 @@ mod tests {
         )
         .unwrap();
 
-        let embeddings: Vec<Vector> = (0..5)
-            .map(|i| Vector::from(vec![i as f32, i as f32]))
+        let embeddings: Vec<_> = (0..5)
+            .map(|i| Arc::new(Vector::from(vec![i as f32, i as f32])))
             .collect();
 
         let backend = inmem::InmemBackend::new();

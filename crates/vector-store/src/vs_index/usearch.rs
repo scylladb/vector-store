@@ -1387,7 +1387,7 @@ mod tests {
                         .add_vector(
                             partition_id,
                             id.into(),
-                            vec![0.0f32; dimensions.get()].into(),
+                            Arc::new(vec![0.0f32; dimensions.get()].into()),
                             ShippingLabel::empty(),
                         )
                         .await
@@ -1468,7 +1468,7 @@ mod tests {
             .add_vector(
                 partition_id,
                 1.into(),
-                vec![1., 1., 1.].into(),
+                Arc::new(vec![1., 1., 1.].into()),
                 ShippingLabel::empty(),
             )
             .await
@@ -1477,7 +1477,7 @@ mod tests {
             .add_vector(
                 partition_id,
                 2.into(),
-                vec![2., -2., 2.].into(),
+                Arc::new(vec![2., -2., 2.].into()),
                 ShippingLabel::empty(),
             )
             .await
@@ -1486,7 +1486,7 @@ mod tests {
             .add_vector(
                 partition_id,
                 3.into(),
-                vec![3., 3., 3.].into(),
+                Arc::new(vec![3., 3., 3.].into()),
                 ShippingLabel::empty(),
             )
             .await
@@ -1539,7 +1539,7 @@ mod tests {
             .add_vector(
                 partition_id,
                 3.into(),
-                vec![2.1, -2.1, 2.1].into(),
+                Arc::new(vec![2.1, -2.1, 2.1].into()),
                 ShippingLabel::empty(),
             )
             .await
@@ -1631,7 +1631,7 @@ mod tests {
             .add_vector(
                 partition_id,
                 1.into(),
-                vector.clone().into(),
+                Arc::new(vector.clone().into()),
                 ShippingLabel::empty(),
             )
             .await
@@ -1825,7 +1825,7 @@ mod tests {
             .add_vector(
                 partition_id,
                 1.into(),
-                vec![1., 1., 1.].into(),
+                Arc::new(vec![1., 1., 1.].into()),
                 ShippingLabel::empty(),
             )
             .await
@@ -1845,7 +1845,7 @@ mod tests {
             .add_vector(
                 partition_id,
                 1.into(),
-                vec![1., 1., 1.].into(),
+                Arc::new(vec![1., 1., 1.].into()),
                 ShippingLabel::empty(),
             )
             .await

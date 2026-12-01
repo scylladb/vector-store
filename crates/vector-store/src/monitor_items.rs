@@ -70,7 +70,7 @@ pub(crate) trait IndexDispatch {
         &self,
         _partition_id: PartitionId,
         _primary_id: PrimaryId,
-        _vector: Vector,
+        _vector: Arc<Vector>,
         _shipping_label: ShippingLabel,
     ) -> impl Future<Output = IndexStatus> + Send {
         async move {
@@ -83,7 +83,7 @@ pub(crate) trait IndexDispatch {
         &self,
         _partition_id: PartitionId,
         _primary_id: PrimaryId,
-        _document: String,
+        _document: Arc<String>,
         _shipping_label: ShippingLabel,
     ) -> impl Future<Output = IndexStatus> + Send {
         async move {
@@ -116,7 +116,7 @@ impl IndexDispatch for mpsc::Sender<VsIndexModify> {
         &self,
         partition_id: PartitionId,
         primary_id: PrimaryId,
-        vector: Vector,
+        vector: Arc<Vector>,
         shipping_label: ShippingLabel,
     ) -> IndexStatus {
         VsIndexModifyExt::add_vector(self, partition_id, primary_id, vector, shipping_label)
@@ -155,7 +155,7 @@ impl IndexDispatch for mpsc::Sender<FtsIndex> {
         &self,
         _partition_id: PartitionId,
         primary_id: PrimaryId,
-        document: String,
+        document: Arc<String>,
         shipping_label: ShippingLabel,
     ) -> IndexStatus {
         FtsIndexExt::add_document(self, primary_id, document, shipping_label)
@@ -192,7 +192,7 @@ impl IndexDispatch for mpsc::Sender<PatternIndex> {
         &self,
         _partition_id: PartitionId,
         primary_id: PrimaryId,
-        document: String,
+        document: Arc<String>,
         shipping_label: ShippingLabel,
     ) -> IndexStatus {
         PatternIndexExt::add_document(self, primary_id, document, shipping_label)
@@ -368,6 +368,7 @@ async fn process_operations<I: IndexDispatch>(
                 is_update,
             } => {
                 let op_label = if is_update { OP_UPDATE } else { OP_INSERT };
+                let vector = Arc::new(vector);
                 if index
                     .add_vector(
                         partition_id,
@@ -398,6 +399,7 @@ async fn process_operations<I: IndexDispatch>(
                 is_update,
             } => {
                 let op_label = if is_update { OP_UPDATE } else { OP_INSERT };
+                let document = Arc::new(document);
                 if index
                     .add_document(
                         partition_id,
@@ -645,7 +647,7 @@ mod tests {
         };
         assert_eq!(primary_id, 2.into());
         assert_eq!(partition_id, 3.into());
-        assert_eq!(embedding, vec![4.].into());
+        assert_eq!(embedding.as_ref(), &vec![4.].into());
         assert!(shipping_label.is_fullscan());
 
         drop(tx_db_rows);
@@ -722,7 +724,7 @@ mod tests {
         };
         assert_eq!(primary_id, 2.into());
         assert_eq!(partition_id, 3.into());
-        assert_eq!(embedding, vec![4.].into());
+        assert_eq!(embedding.as_ref(), &vec![4.].into());
         drop(shipping_label);
 
         drop(tx_db_rows);
@@ -817,7 +819,7 @@ mod tests {
         };
         assert_eq!(primary_id, 3.into());
         assert_eq!(partition_id, 3.into());
-        assert_eq!(embedding, vec![4.].into());
+        assert_eq!(embedding.as_ref(), &vec![4.].into());
 
         drop(tx_db_rows);
         assert!(rx_index.recv().await.is_none());
@@ -978,7 +980,7 @@ mod tests {
         };
         assert_eq!(primary_id, 1.into());
         assert_eq!(partition_id, 2.into());
-        assert_eq!(embedding, vec![10.].into());
+        assert_eq!(embedding.as_ref(), &vec![10.].into());
         let insert = shipping_label;
 
         // Second: remove half of the update
@@ -1008,7 +1010,7 @@ mod tests {
         assert!(shipping_label.is_empty());
         assert_eq!(primary_id, 5.into());
         assert_eq!(partition_id, 4.into());
-        assert_eq!(embedding, vec![20.].into());
+        assert_eq!(embedding.as_ref(), &vec![20.].into());
 
         drop(tx_db_rows);
         assert!(rx_index.recv().await.is_none());
