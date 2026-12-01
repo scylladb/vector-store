@@ -5,11 +5,16 @@
 
 use std::num::NonZeroUsize;
 use tokio::runtime::Handle;
-use tokio::task::Unconstrained;
 use tokio::task::coop;
+use tokio::task::coop::Coop;
+use tokio::task::coop::Unconstrained;
 
 pub(crate) fn hotpath_async<F>(inner: F) -> Unconstrained<F> {
     coop::unconstrained(inner)
+}
+
+pub(crate) fn normalpath_async<F: Future>(inner: F) -> Coop<F> {
+    coop::cooperative(inner)
 }
 
 pub(crate) fn num_workers() -> NonZeroUsize {

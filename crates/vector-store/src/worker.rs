@@ -7,20 +7,25 @@ use crate::perf;
 use async_channel::Sender;
 use futures::future::BoxFuture;
 use std::future::Future;
+use std::panic;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
-use tokio::runtime::Builder;
+use std::thread::Builder;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tracing::Instrument;
 use tracing::debug;
+use tracing::error;
 use tracing::error_span;
 
 /// A lambda creating a future, instead of the future itself. The future has to be
 /// created by the runtime which polls it.
 type NewTaskFuture = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>;
+
+type Task = Box<dyn FnOnce() + Send>;
 
 fn new_task_future<Fut>(f: impl FnOnce() -> Fut + Send + 'static) -> NewTaskFuture
 where
@@ -31,19 +36,15 @@ where
 
 #[allow(clippy::enum_variant_names)]
 pub(crate) enum Worker {
-    SpawnNonBlocking { f: Box<dyn FnOnce() + Send> },
-    SpawnBlocking { f: Box<dyn FnOnce() + Send> },
-    SpawnAsyncNonBlocking { f: NewTaskFuture },
-    SpawnAsyncBlocking { f: NewTaskFuture },
+    SpawnNonBlocking { task: Task },
+    SpawnBlocking { task: Task },
+    SpawnAsync { task: NewTaskFuture },
 }
 
 pub(crate) trait WorkerExt {
     async fn spawn_non_blocking(&self, f: impl FnOnce() + Send + 'static);
     async fn spawn_blocking(&self, f: impl FnOnce() + Send + 'static);
-    async fn spawn_async_non_blocking<Fut>(&self, f: impl FnOnce() -> Fut + Send + 'static)
-    where
-        Fut: Future<Output = ()> + Send + 'static;
-    async fn spawn_async_blocking<Fut>(&self, f: impl FnOnce() -> Fut + Send + 'static)
+    async fn spawn_async<Fut>(&self, f: impl FnOnce() -> Fut + Send + 'static)
     where
         Fut: Future<Output = ()> + Send + 'static;
 }
@@ -51,139 +52,110 @@ pub(crate) trait WorkerExt {
 impl WorkerExt for Sender<Worker> {
     #[hotpath::measure]
     async fn spawn_non_blocking(&self, f: impl FnOnce() + Send + 'static) {
-        self.send(Worker::SpawnNonBlocking { f: Box::new(f) })
+        self.send(Worker::SpawnNonBlocking { task: Box::new(f) })
             .await
             .expect("WorkerExt::spawn_non_blocking: internal actor should receive request");
     }
 
     #[hotpath::measure]
     async fn spawn_blocking(&self, f: impl FnOnce() + Send + 'static) {
-        self.send(Worker::SpawnBlocking { f: Box::new(f) })
+        self.send(Worker::SpawnBlocking { task: Box::new(f) })
             .await
             .expect("WorkerExt::spawn_blocking: internal actor should receive request");
     }
 
     #[hotpath::measure]
-    async fn spawn_async_non_blocking<Fut>(&self, f: impl FnOnce() -> Fut + Send + 'static)
+    async fn spawn_async<Fut>(&self, f: impl FnOnce() -> Fut + Send + 'static)
     where
         Fut: Future<Output = ()> + Send + 'static,
     {
-        self.send(Worker::SpawnAsyncNonBlocking {
-            f: new_task_future(f),
+        self.send(Worker::SpawnAsync {
+            task: new_task_future(f),
         })
         .await
-        .expect("WorkerExt::spawn_async_non_blocking: internal actor should receive request");
-    }
-
-    #[hotpath::measure]
-    async fn spawn_async_blocking<Fut>(&self, f: impl FnOnce() -> Fut + Send + 'static)
-    where
-        Fut: Future<Output = ()> + Send + 'static,
-    {
-        self.send(Worker::SpawnAsyncBlocking {
-            f: new_task_future(f),
-        })
-        .await
-        .expect("WorkerExt::spawn_async_blocking: internal actor should receive request");
+        .expect("WorkerExt::spawn_async: internal actor should receive request");
     }
 }
 
-fn try_acquire_thread(
+struct Thread {
     id: usize,
-    in_flow: usize,
-    workers: usize,
-    thread_operations_in_flow: &AtomicUsize,
-) -> bool {
-    // If all workers are busy, we need to execute the blocking task in a
-    // separate thread to avoid starving runtime.
-    if in_flow != workers {
-        return false;
+    tx: mpsc::Sender<(Task, oneshot::Sender<thread::Result<()>>)>,
+}
+
+impl Thread {
+    fn new(id: usize) -> Self {
+        let (tx, mut rx) = mpsc::channel::<(Task, oneshot::Sender<thread::Result<()>>)>(1);
+
+        Builder::new()
+            .name(format!("worker-{id}"))
+            .spawn(move || {
+                while let Some((task, tx)) = rx.blocking_recv() {
+                    let result = panic::catch_unwind(AssertUnwindSafe(task));
+                    _ = tx.send(result);
+                }
+            })
+            .expect("Worker: failed to spawn internal thread");
+        Thread { id, tx }
     }
-    let thread_in_flow = thread_operations_in_flow.fetch_add(1, Ordering::Relaxed) + 1;
-    hotpath::val!("worker::thread_in_flow").set(&(id, in_flow, thread_in_flow));
-    if thread_in_flow == 1 {
-        true
-    } else {
-        thread_operations_in_flow.fetch_sub(1, Ordering::Relaxed);
-        false
+
+    async fn run(&self, task: Task) {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send((task, tx))
+            .await
+            .expect("Worker: internal thread should receive task");
+        if let Ok(Err(_)) = rx.await {
+            error!("worker-{id} task panicked", id = self.id);
+        }
     }
 }
 
-async fn run_in_thread(
-    tx_thread: &mpsc::Sender<(NewTaskFuture, oneshot::Sender<()>)>,
-    thread_operations_in_flow: &AtomicUsize,
-    f: NewTaskFuture,
-) {
-    let (tx_call, rx_call) = oneshot::channel();
-    tx_thread
-        .send((f, tx_call))
-        .await
-        .expect("Worker: internal thread should receive task");
-    _ = rx_call.await;
-    thread_operations_in_flow.fetch_sub(1, Ordering::Relaxed);
+struct IncrementGuard<'a>(&'a AtomicUsize);
+
+impl IncrementGuard<'_> {
+    fn new(counter: &AtomicUsize) -> (IncrementGuard<'_>, usize) {
+        let previous = counter.fetch_add(1, Ordering::Relaxed);
+        (IncrementGuard(counter), previous + 1)
+    }
+}
+
+impl Drop for IncrementGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 pub(crate) fn new() -> Sender<Worker> {
     let (tx_worker, rx_worker) = async_channel::bounded(perf::channel_size().into());
-    let (tx_thread, mut rx_thread) = mpsc::channel::<(NewTaskFuture, oneshot::Sender<()>)>(1);
 
-    // Dedicated thread for long tasks to avoid starving runtime.
-    thread::spawn(move || {
-        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
-
-        runtime.block_on(async move {
-            while let Some((f, tx_call)) = rx_thread.recv().await {
-                f().await;
-                _ = tx_call.send(());
-            }
-        });
-    });
-
-    let operations_in_flow = Arc::new(AtomicUsize::new(0));
-    let thread_operations_in_flow = Arc::new(AtomicUsize::new(0));
+    let non_blocking_in_flow = Arc::new(AtomicUsize::new(0));
     let workers = perf::num_workers().into();
     (0..workers).for_each(|id| {
+        let thread = Thread::new(id);
         let rx_worker = rx_worker.clone();
-        let tx_thread = tx_thread.clone();
-        let operations_in_flow = Arc::clone(&operations_in_flow);
-        let thread_operations_in_flow = Arc::clone(&thread_operations_in_flow);
+        let non_blocking_in_flow = Arc::clone(&non_blocking_in_flow);
         tokio::spawn(perf::hotpath_async(
             async move {
                 debug!("starting");
-
                 while let Ok(msg) = rx_worker.recv().await {
-                    let in_flow = operations_in_flow.fetch_add(1, Ordering::Relaxed) + 1;
-                    hotpath::val!("worker::in_flow").set(&(id, in_flow));
                     match msg {
-                        Worker::SpawnNonBlocking { f } => {
-                            f();
-                        }
-                        Worker::SpawnAsyncNonBlocking { f } => {
-                            f().await;
-                        }
-                        Worker::SpawnBlocking { f } => {
-                            if try_acquire_thread(id, in_flow, workers, &thread_operations_in_flow)
-                            {
-                                run_in_thread(
-                                    &tx_thread,
-                                    &thread_operations_in_flow,
-                                    new_task_future(move || async move { f() }),
-                                )
-                                .await;
+                        Worker::SpawnNonBlocking { task } => {
+                            let (_guard, in_flow) = IncrementGuard::new(&non_blocking_in_flow);
+                            if in_flow == workers {
+                                thread.run(task).await;
                             } else {
-                                f();
+                                task();
                             }
                         }
-                        Worker::SpawnAsyncBlocking { f } => {
-                            if try_acquire_thread(id, in_flow, workers, &thread_operations_in_flow)
-                            {
-                                run_in_thread(&tx_thread, &thread_operations_in_flow, f).await;
-                            } else {
-                                f().await;
-                            }
+
+                        Worker::SpawnBlocking { task } => {
+                            thread.run(task).await;
+                        }
+
+                        Worker::SpawnAsync { task } => {
+                            perf::normalpath_async(task()).await;
                         }
                     }
-                    operations_in_flow.fetch_sub(1, Ordering::Relaxed);
                 }
 
                 debug!("finished");

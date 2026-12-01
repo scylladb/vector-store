@@ -350,22 +350,15 @@ async fn dispatch_task<T, B>(
     T: TableSearch + Send + Sync + 'static,
     B: DiskannBackend,
 {
-    let non_blocking = is_non_blocking(&msg);
     let table = Arc::clone(table);
     let params = Arc::clone(params);
     let backend = Arc::clone(backend);
 
     let task = move || process(backend, partition, table, params, size, msg);
-    if non_blocking {
-        worker.spawn_async_non_blocking(task).await;
-    } else {
-        worker.spawn_async_blocking(task).await;
-    }
-}
-
-#[hotpath::measure]
-fn is_non_blocking(msg: &Message) -> bool {
-    matches!(msg, Message::Search(VsIndexSearch::Ann { .. }))
+    // Tasks in diskann are asynchronous, so there should be no cpu bound work. InMemory
+    // indexing seems to be the cpu bound work, but it is not production ready yet. Before
+    // that, we should provide a real async interface for InMemory.
+    worker.spawn_async(task).await;
 }
 
 #[hotpath::measure]

@@ -1010,26 +1010,12 @@ async fn dispatch_task<I, T>(
     let table = Arc::clone(table);
     let dimensions = state.dimensions;
     let size = Arc::clone(&state.size);
-    if is_non_blocking(&msg) {
-        worker
-            .spawn_non_blocking(move || {
-                process(&partition, table, dimensions, size, msg);
-                drop(operation_permit);
-            })
-            .await;
-        return;
-    }
     worker
-        .spawn_blocking(move || {
+        .spawn_non_blocking(move || {
             process(&partition, table, dimensions, size, msg);
             drop(operation_permit);
         })
         .await;
-}
-
-#[hotpath::measure]
-fn is_non_blocking(msg: &Message) -> bool {
-    matches!(msg, Message::Search(VsIndexSearch::Ann { .. }))
 }
 
 #[hotpath::measure]
