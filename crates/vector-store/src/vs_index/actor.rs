@@ -42,6 +42,7 @@ pub(crate) fn empty_column_values(
         .collect()
 }
 
+#[derive(Debug)]
 pub enum VsIndexModify {
     MutationsInFlow {
         tx: oneshot::Sender<anyhow::Result<NonZeroUsize>>,
