@@ -19,6 +19,7 @@ use crate::memory::Allocate;
 use crate::memory::Memory;
 use crate::memory::MemoryExt;
 use crate::perf;
+use crate::shipping_label::ShippingLabel;
 use crate::table::IndexId;
 use crate::table::PartitionId;
 use crate::table::PrimaryId;
@@ -970,10 +971,17 @@ where
 
         Message::Modify(VsIndexModify::RemoveVector { partition_id, .. }) => {
             let index_id = partition_id.index_id();
-            states
-                .get_mut(&index_id)
-                .zip(partitions.get(&partition_id))
-                .map(|(state, partition)| (state, Arc::clone(partition), msg))
+            let state_partition = states.get_mut(&index_id).zip(partitions.get(&partition_id));
+            if let Some((state, partition)) = state_partition {
+                Some((state, Arc::clone(partition), msg))
+            } else {
+                let Message::Modify(VsIndexModify::RemoveVector { shipping_label, .. }) = msg
+                else {
+                    unreachable!();
+                };
+                shipping_label.commit();
+                None
+            }
         }
 
         Message::Modify(VsIndexModify::RemovePartition { partition_id }) => {
@@ -1039,9 +1047,15 @@ fn process<I, T>(
         Message::Modify(VsIndexModify::AddVector {
             primary_id,
             embedding,
-            shipping_label: _shipping_label,
+            shipping_label,
             ..
-        }) => add(partition, primary_id, &embedding, &size),
+        }) => match validator::embedding_dimensions(&embedding, dimensions) {
+            Ok(()) => add(partition, primary_id, &embedding, &size, shipping_label),
+            Err(err) => {
+                warn!("process: unable to add vector: {err}");
+                shipping_label.commit();
+            }
+        },
 
         Message::Search(VsIndexSearch::Ann {
             embedding,
@@ -1080,9 +1094,9 @@ fn process<I, T>(
 
         Message::Modify(VsIndexModify::RemoveVector {
             primary_id,
-            shipping_label: _shipping_label,
+            shipping_label,
             ..
-        }) => remove(partition, primary_id, &size),
+        }) => remove(partition, primary_id, &size, shipping_label),
 
         Message::Modify(VsIndexModify::MutationsInFlow { .. })
         | Message::Modify(VsIndexModify::RemovePartition { .. }) => unreachable!(),
@@ -1110,6 +1124,7 @@ fn add<I>(
     primary_id: PrimaryId,
     embedding: &Vector,
     size: &AtomicUsize,
+    shipping_label: ShippingLabel,
 ) where
     I: UsearchIndex + Send + Sync + 'static,
 {
@@ -1118,20 +1133,26 @@ fn add<I>(
     } else {
         partition.size.fetch_add(1, Ordering::Relaxed);
         size.fetch_add(1, Ordering::Relaxed);
+        shipping_label.commit();
     }
 }
 
 #[hotpath::measure]
-fn remove<I>(partition: &PartitionState<I>, row_id: PrimaryId, size: &AtomicUsize)
-where
+fn remove<I>(
+    partition: &PartitionState<I>,
+    row_id: PrimaryId,
+    size: &AtomicUsize,
+    shipping_label: ShippingLabel,
+) where
     I: UsearchIndex + Send + Sync + 'static,
 {
     match partition.idx.remove(row_id) {
         Err(err) => warn!("remove: unable to remove embeddings: {err}"),
-        Ok(false) => {}
+        Ok(false) => shipping_label.commit(),
         Ok(true) => {
             size.fetch_sub(1, Ordering::Relaxed);
             partition.size.fetch_sub(1, Ordering::Relaxed);
+            shipping_label.commit();
         }
     }
 }

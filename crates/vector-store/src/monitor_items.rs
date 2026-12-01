@@ -22,6 +22,7 @@ use crate::metrics::OP_UPDATE;
 use crate::pattern_index::PatternIndex;
 use crate::pattern_index::PatternIndexExt;
 use crate::perf;
+use crate::shipping_label::Retry;
 use crate::table::Operation;
 use crate::table::PartitionId;
 use crate::table::PrimaryId;
@@ -33,9 +34,12 @@ use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::RwLock;
+use std::time::Duration;
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::mpsc::Sender;
+use tokio::time;
 use tracing::Instrument;
 use tracing::debug;
 use tracing::error;
@@ -253,12 +257,41 @@ impl InFlight {
         }
     }
 
-    async fn wait(&mut self, partition_id: PartitionId, primary_id: PrimaryId) {
-        while self.ids.contains(&(partition_id, primary_id))
-            && let Some(applied) = self.rx.recv().await
-        {
-            self.ids.remove(&applied);
+    async fn wait<T: IndexDispatch>(
+        &mut self,
+        index: &T,
+        partition_id: PartitionId,
+        primary_id: PrimaryId,
+    ) {
+        while self.ids.contains(&(partition_id, primary_id)) {
+            index.commit().await;
+            const TIMEOUT_PROCESSING: Duration = Duration::from_millis(1);
+            match time::timeout(TIMEOUT_PROCESSING, self.rx.recv()).await {
+                Ok(None) => break,
+                Ok(Some(applied)) => {
+                    self.ids.remove(&applied);
+                }
+                Err(_) => {}
+            }
         }
+    }
+}
+
+struct ReserveRetry {
+    semaphore: Arc<Semaphore>,
+    tx: mpsc::UnboundedSender<ShippingLabel>,
+}
+
+impl ReserveRetry {
+    fn new(size: NonZeroUsize) -> (mpsc::UnboundedReceiver<ShippingLabel>, Self) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let semaphore = Arc::new(Semaphore::new(size.get()));
+        (rx, Self { semaphore, tx })
+    }
+
+    async fn reserve(&self) -> Option<Retry> {
+        let permit = Arc::clone(&self.semaphore).acquire_owned().await.ok()?;
+        Some(Retry::new(permit, self.tx.downgrade()))
     }
 }
 
@@ -273,6 +306,20 @@ where
     T: Send + 'static,
     mpsc::Sender<T>: IndexDispatch,
 {
+    let (mut rx_retry, reserve_retry) = ReserveRetry::new(index.mutations_in_flow().await?);
+    tokio::spawn({
+        let index = index.clone();
+        async move {
+            while let Some(shipping_label) = rx_retry.recv().await {
+                if process_label(shipping_label, &index).await.is_dead() {
+                    error!("Index disappeared while processing a retry");
+                    break;
+                }
+            }
+        }
+        .instrument(error_span!("monitor_items_retry", "{key}"))
+    });
+
     let (tx, mut rx) = mpsc::channel(perf::channel_size().into());
     let key_for_span = key.clone();
     // Taken here, before the engine adds the index, so that a deletion of the index, which removes
@@ -302,12 +349,13 @@ where
                         if operations.is_empty() {
                             shipping_label.commit();
                         } else {
-                            if process_operations(operations, &index, &mut in_flight, shipping_label, &metrics, &key).await.is_dead() {
+                            if process_operations(operations, &index, &mut in_flight, shipping_label, &reserve_retry, &metrics, &key).await.is_dead() {
                                 error!("Index for {key:?} disappeared while processing a row");
                                 break;
                             }
                         }
                     }
+
                     _ = rx.recv() => { }
                 }
             }
@@ -356,6 +404,7 @@ async fn process_operations<I: IndexDispatch>(
     index: &I,
     in_flight: &mut InFlight,
     mut shipping_label: ShippingLabel,
+    reserve_retry: &ReserveRetry,
     metrics: &Metrics,
     index_key: &IndexKey,
 ) -> IndexStatus {
@@ -368,16 +417,27 @@ async fn process_operations<I: IndexDispatch>(
                 is_update,
             } => {
                 let op_label = if is_update { OP_UPDATE } else { OP_INSERT };
+
+                let Some(retry) = reserve_retry.reserve().await else {
+                    return IndexStatus::Dead;
+                };
                 let vector = Arc::new(vector);
-                if index
+                let Some(shipping_label) = shipping_label
+                    .take()
                     .add_vector(
                         partition_id,
                         primary_id,
-                        vector,
-                        shipping_label
-                            .take()
-                            .applying(in_flight.add(partition_id, primary_id)),
+                        Arc::clone(&vector),
+                        retry,
+                        in_flight.add(partition_id, primary_id),
                     )
+                    .await
+                else {
+                    return IndexStatus::Dead;
+                };
+
+                if index
+                    .add_vector(partition_id, primary_id, vector, shipping_label)
                     .await
                     .is_dead()
                 {
@@ -399,16 +459,27 @@ async fn process_operations<I: IndexDispatch>(
                 is_update,
             } => {
                 let op_label = if is_update { OP_UPDATE } else { OP_INSERT };
+
+                let Some(retry) = reserve_retry.reserve().await else {
+                    return IndexStatus::Dead;
+                };
                 let document = Arc::new(document);
-                if index
+                let Some(shipping_label) = shipping_label
+                    .take()
                     .add_document(
                         partition_id,
                         primary_id,
-                        document,
-                        shipping_label
-                            .take()
-                            .applying(in_flight.add(partition_id, primary_id)),
+                        Arc::clone(&document),
+                        retry,
+                        in_flight.add(partition_id, primary_id),
                     )
+                    .await
+                else {
+                    return IndexStatus::Dead;
+                };
+
+                if index
+                    .add_document(partition_id, primary_id, document, shipping_label)
                     .await
                     .is_dead()
                 {
@@ -427,12 +498,23 @@ async fn process_operations<I: IndexDispatch>(
                 primary_id,
                 partition_id,
             } => {
-                in_flight.wait(partition_id, primary_id).await;
+                in_flight.wait(index, partition_id, primary_id).await;
+
+                let Some(retry) = reserve_retry.reserve().await else {
+                    return IndexStatus::Dead;
+                };
 
                 // The index applies the removal apart from the add, which may go to another
                 // partition, so the removal marks the index too.
+                let Some(shipping_label) = shipping_label
+                    .marker()
+                    .remove_value(partition_id, primary_id, retry)
+                    .await
+                else {
+                    return IndexStatus::Dead;
+                };
                 if index
-                    .remove_value(partition_id, primary_id, shipping_label.marker())
+                    .remove_value(partition_id, primary_id, shipping_label)
                     .await
                     .is_dead()
                 {
@@ -443,10 +525,21 @@ async fn process_operations<I: IndexDispatch>(
                 primary_id,
                 partition_id,
             } => {
-                in_flight.wait(partition_id, primary_id).await;
+                in_flight.wait(index, partition_id, primary_id).await;
 
+                let Some(retry) = reserve_retry.reserve().await else {
+                    return IndexStatus::Dead;
+                };
+
+                let Some(shipping_label) = shipping_label
+                    .take()
+                    .remove_value(partition_id, primary_id, retry)
+                    .await
+                else {
+                    return IndexStatus::Dead;
+                };
                 if index
-                    .remove_value(partition_id, primary_id, shipping_label.take())
+                    .remove_value(partition_id, primary_id, shipping_label)
                     .await
                     .is_dead()
                 {
@@ -470,6 +563,26 @@ async fn process_operations<I: IndexDispatch>(
     }
 
     IndexStatus::Live
+}
+
+async fn process_label<I: IndexDispatch>(shipping_label: ShippingLabel, index: &I) -> IndexStatus {
+    if let Some((partition_id, primary_id, vector)) = shipping_label.as_add_vector() {
+        index
+            .add_vector(partition_id, primary_id, vector, shipping_label)
+            .await
+    } else if let Some((partition_id, primary_id, document)) = shipping_label.as_add_document() {
+        index
+            .add_document(partition_id, primary_id, document, shipping_label)
+            .await
+    } else if let Some((partition_id, primary_id)) = shipping_label.as_remove_value() {
+        index
+            .remove_value(partition_id, primary_id, shipping_label)
+            .await
+    } else {
+        debug!("retry for unknown type: {shipping_label:?}");
+        shipping_label.commit();
+        IndexStatus::Live
+    }
 }
 
 #[cfg(test)]
@@ -545,15 +658,21 @@ mod tests {
         let metrics: Arc<Metrics> = Arc::new(Metrics::new());
         let table = Arc::new(RwLock::new(MockTableModify::new()));
         let index_key = IndexKey::new(&"vector".to_string().into(), &"store".to_string().into());
-        let _actor = new(
+
+        let task_actor = tokio::spawn(new(
             index_key.clone(),
             Arc::clone(&table),
             rx_db_rows,
             tx_index,
-            metrics,
-        )
-        .await
-        .unwrap();
+            Arc::clone(&metrics),
+        ));
+
+        let Some(VsIndexModify::MutationsInFlow { tx }) = rx_index.recv().await else {
+            unreachable!();
+        };
+        tx.send(Ok(NonZeroUsize::new(10).unwrap())).unwrap();
+
+        let _actor = task_actor.await.unwrap().unwrap();
 
         let primary_key: PrimaryKey = [CqlValue::Int(1)].into();
         let values = NonemptyBox::new([Timestamped::new(
@@ -590,15 +709,21 @@ mod tests {
         let metrics: Arc<Metrics> = Arc::new(Metrics::new());
         let table = Arc::new(RwLock::new(MockTableModify::new()));
         let index_key = IndexKey::new(&"vector".to_string().into(), &"store".to_string().into());
-        let _actor = new(
+
+        let task_actor = tokio::spawn(new(
             index_key.clone(),
             Arc::clone(&table),
             rx_db_rows,
             tx_index,
             Arc::clone(&metrics),
-        )
-        .await
-        .unwrap();
+        ));
+
+        let Some(VsIndexModify::MutationsInFlow { tx }) = rx_index.recv().await else {
+            unreachable!();
+        };
+        tx.send(Ok(NonZeroUsize::new(10).unwrap())).unwrap();
+
+        let _actor = task_actor.await.unwrap().unwrap();
 
         let primary_key: PrimaryKey = [CqlValue::Int(1)].into();
         let values = NonemptyBox::new([Timestamped::new(
@@ -668,15 +793,21 @@ mod tests {
         let metrics: Arc<Metrics> = Arc::new(Metrics::new());
         let table = Arc::new(RwLock::new(MockTableModify::new()));
         let index_key = IndexKey::new(&"vector".to_string().into(), &"store".to_string().into());
-        let _actor = new(
+
+        let task_actor = tokio::spawn(new(
             index_key.clone(),
             Arc::clone(&table),
             rx_db_rows,
             tx_index,
             Arc::clone(&metrics),
-        )
-        .await
-        .unwrap();
+        ));
+
+        let Some(VsIndexModify::MutationsInFlow { tx }) = rx_index.recv().await else {
+            unreachable!();
+        };
+        tx.send(Ok(NonZeroUsize::new(10).unwrap())).unwrap();
+
+        let _actor = task_actor.await.unwrap().unwrap();
 
         let primary_key: PrimaryKey = [CqlValue::Int(1)].into();
         let values = NonemptyBox::new([Timestamped::new(
@@ -744,15 +875,21 @@ mod tests {
         let metrics: Arc<Metrics> = Arc::new(Metrics::new());
         let table = Arc::new(RwLock::new(MockTableModify::new()));
         let index_key = IndexKey::new(&"vector".to_string().into(), &"store".to_string().into());
-        let _actor = new(
+
+        let task_actor = tokio::spawn(new(
             index_key.clone(),
             Arc::clone(&table),
             rx_db_rows,
             tx_index,
             Arc::clone(&metrics),
-        )
-        .await
-        .unwrap();
+        ));
+
+        let Some(VsIndexModify::MutationsInFlow { tx }) = rx_index.recv().await else {
+            unreachable!();
+        };
+        tx.send(Ok(NonZeroUsize::new(10).unwrap())).unwrap();
+
+        let _actor = task_actor.await.unwrap().unwrap();
 
         let primary_key: PrimaryKey = [CqlValue::Int(1)].into();
         let values = NonemptyBox::new([Timestamped::new(
@@ -835,15 +972,21 @@ mod tests {
         let (tx_index, mut rx_index) = mpsc::channel::<VsIndexModify>(10);
         let table = Arc::new(RwLock::new(MockTableModify::new()));
         let index_key = IndexKey::new(&"vector".to_string().into(), &"store".to_string().into());
-        let _actor = new(
-            index_key,
+
+        let task_actor = tokio::spawn(new(
+            index_key.clone(),
             Arc::clone(&table),
             rx_db_rows,
             tx_index,
             Arc::new(Metrics::new()),
-        )
-        .await
-        .unwrap();
+        ));
+
+        let Some(VsIndexModify::MutationsInFlow { tx }) = rx_index.recv().await else {
+            unreachable!();
+        };
+        tx.send(Ok(NonZeroUsize::new(10).unwrap())).unwrap();
+
+        let _actor = task_actor.await.unwrap().unwrap();
 
         table
             .write()
@@ -909,15 +1052,21 @@ mod tests {
         let metrics: Arc<Metrics> = Arc::new(Metrics::new());
         let table = Arc::new(RwLock::new(MockTableModify::new()));
         let index_key = IndexKey::new(&"vector".to_string().into(), &"store".to_string().into());
-        let _actor = new(
+
+        let task_actor = tokio::spawn(new(
             index_key.clone(),
             Arc::clone(&table),
             rx_db_rows,
             tx_index,
             Arc::clone(&metrics),
-        )
-        .await
-        .unwrap();
+        ));
+
+        let Some(VsIndexModify::MutationsInFlow { tx }) = rx_index.recv().await else {
+            unreachable!();
+        };
+        tx.send(Ok(NonZeroUsize::new(10).unwrap())).unwrap();
+
+        let _actor = task_actor.await.unwrap().unwrap();
 
         let primary_key: PrimaryKey = [CqlValue::Int(1)].into();
         let values = NonemptyBox::new([Timestamped::new(
@@ -1028,15 +1177,21 @@ mod tests {
         let metrics: Arc<Metrics> = Arc::new(Metrics::new());
         let table = Arc::new(RwLock::new(MockTableModify::new()));
         let index_key = IndexKey::new(&"vector".to_string().into(), &"store".to_string().into());
-        let _actor = new(
+
+        let task_actor = tokio::spawn(new(
             index_key.clone(),
             Arc::clone(&table),
             rx_db_rows,
             tx_index,
             Arc::clone(&metrics),
-        )
-        .await
-        .unwrap();
+        ));
+
+        let Some(VsIndexModify::MutationsInFlow { tx }) = rx_index.recv().await else {
+            unreachable!();
+        };
+        tx.send(Ok(NonZeroUsize::new(10).unwrap())).unwrap();
+
+        let _actor = task_actor.await.unwrap().unwrap();
 
         let primary_key: PrimaryKey = [CqlValue::Int(1)].into();
         let values =
@@ -1087,15 +1242,21 @@ mod tests {
         let metrics: Arc<Metrics> = Arc::new(Metrics::new());
         let table = Arc::new(RwLock::new(MockTableModify::new()));
         let index_key = IndexKey::new(&"vector".to_string().into(), &"store".to_string().into());
-        let _actor = new(
+
+        let task_actor = tokio::spawn(new(
             index_key.clone(),
             Arc::clone(&table),
             rx_db_rows,
             tx_index,
             Arc::clone(&metrics),
-        )
-        .await
-        .unwrap();
+        ));
+
+        let Some(VsIndexModify::MutationsInFlow { tx }) = rx_index.recv().await else {
+            unreachable!();
+        };
+        tx.send(Ok(NonZeroUsize::new(10).unwrap())).unwrap();
+
+        let _actor = task_actor.await.unwrap().unwrap();
 
         let primary_key: PrimaryKey = [CqlValue::Int(1)].into();
         table
@@ -1148,15 +1309,21 @@ mod tests {
         let metrics: Arc<Metrics> = Arc::new(Metrics::new());
         let table = Arc::new(RwLock::new(MockTableModify::new()));
         let index_key = IndexKey::new(&"vector".to_string().into(), &"store".to_string().into());
-        let _actor = new(
+
+        let task_actor = tokio::spawn(new(
             index_key.clone(),
             Arc::clone(&table),
             rx_db_rows,
             tx_index,
             Arc::clone(&metrics),
-        )
-        .await
-        .unwrap();
+        ));
+
+        let Some(VsIndexModify::MutationsInFlow { tx }) = rx_index.recv().await else {
+            unreachable!();
+        };
+        tx.send(Ok(NonZeroUsize::new(10).unwrap())).unwrap();
+
+        let _actor = task_actor.await.unwrap().unwrap();
 
         let primary_key: PrimaryKey = [CqlValue::Int(1)].into();
         let values = NonemptyBox::new([Timestamped::<DbIndexedValue>::new(

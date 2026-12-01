@@ -185,8 +185,16 @@ impl Writer {
     }
 
     /// Waits for the merges of the writer and drops it.
-    fn finish(self) -> tantivy::Result<()> {
-        self.writer.wait_merging_threads()
+    fn finish(mut self) -> tantivy::Result<()> {
+        let result = self.writer.wait_merging_threads();
+        if result.is_ok() {
+            self.uncommitted_docs_shipping_labels
+                .drain(..)
+                .for_each(|shipping_label| {
+                    shipping_label.commit();
+                });
+        }
+        result
     }
 
     /// Whether the merge policy still has segments of the index to merge. Tantivy merges
@@ -246,9 +254,16 @@ impl ReaderInner {
             Ok(opstamp) => {
                 reload_state.reload_failed = false;
                 reload_state.reloaded_opstamp = opstamp;
-                reload_state
-                    .unsearchable_docs
-                    .retain(|committed, _| *committed > opstamp);
+                reload_state.unsearchable_docs.retain(|committed, guards| {
+                    if *committed > opstamp {
+                        true
+                    } else {
+                        guards.drain(..).for_each(|guard| {
+                            guard.commit();
+                        });
+                        false
+                    }
+                });
             }
             Err(err) => {
                 reload_state.reload_failed = true;
@@ -331,13 +346,15 @@ impl Reader {
     }
 
     /// Holds the guards until a reload makes its documents searchable.
-    fn drop_guards_when_searchable(&self, commit_opstamp: Opstamp, guards: Vec<ShippingLabel>) {
+    fn drop_guards_when_searchable(&self, commit_opstamp: Opstamp, mut guards: Vec<ShippingLabel>) {
         let mut reload_state = self.inner.reload_state.lock().unwrap();
         // The watch callback of this commit may have reloaded before the guards got here.
         if commit_opstamp > reload_state.reloaded_opstamp {
             reload_state
                 .unsearchable_docs
                 .insert(commit_opstamp, guards);
+        } else {
+            guards.drain(..).for_each(|guard| guard.commit());
         }
     }
 }

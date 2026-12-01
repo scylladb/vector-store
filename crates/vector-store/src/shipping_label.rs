@@ -295,20 +295,6 @@ impl ShippingLabel {
         }))
     }
 
-    /// Attaches `applied`, which tells the monitor the change is applied when the index calls
-    /// `applied` or drops this guard, whichever comes first.
-    pub(crate) fn applying(
-        mut self,
-        apply: mpsc::UnboundedSender<(PartitionId, PrimaryId)>,
-    ) -> Self {
-        match &mut self.0.info {
-            Info::AddVector(info) => info.apply = apply,
-            Info::AddDocument(info) => info.apply = apply,
-            _ => {}
-        }
-        self
-    }
-
     /// Takes this guard, leaving one that only marks the index (`marker`), so that the later
     /// changes of a row, which get the guard left behind, mark the index too.
     pub(crate) fn take(&mut self) -> Self {

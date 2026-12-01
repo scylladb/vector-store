@@ -17,6 +17,7 @@ use crate::Vector;
 use crate::VsIndexFactory;
 use crate::db_index::DbIndex;
 use crate::perf;
+use crate::shipping_label::ShippingLabel;
 use crate::table::IndexIdGenerator;
 use crate::table::PrimaryId;
 use crate::table::Table;
@@ -290,14 +291,14 @@ async fn process(
         Message::Modify(VsIndexModify::AddVector {
             primary_id,
             embedding,
-            shipping_label: _shipping_label,
+            shipping_label,
             ..
-        }) => add(index_key, primary_id, &embedding, client).await,
+        }) => add(index_key, primary_id, &embedding, client, shipping_label).await,
         Message::Modify(VsIndexModify::RemoveVector {
             primary_id,
-            shipping_label: _shipping_label,
+            shipping_label,
             ..
-        }) => remove(index_key, primary_id, client).await,
+        }) => remove(index_key, primary_id, client, shipping_label).await,
         Message::Search(VsIndexSearch::Ann {
             embedding,
             limit,
@@ -330,8 +331,9 @@ async fn add(
     primary_id: PrimaryId,
     embeddings: &Vector,
     client: Arc<OpenSearch>,
+    shipping_label: ShippingLabel,
 ) {
-    _ = client
+    if client
         .index(IndexParts::IndexId(
             index_key.as_ref().as_ref(),
             &primary_id.as_ref().to_string(),
@@ -347,11 +349,20 @@ async fn add(
         )
         .map_err(|err| {
             error!("add: unable to add embedding for primary_id {primary_id:?}: {err}");
-        });
+        })
+        .is_ok()
+    {
+        shipping_label.commit();
+    }
 }
 
-async fn remove(index_key: Arc<IndexKey>, primary_id: PrimaryId, client: Arc<OpenSearch>) {
-    _ = client
+async fn remove(
+    index_key: Arc<IndexKey>,
+    primary_id: PrimaryId,
+    client: Arc<OpenSearch>,
+    shipping_label: ShippingLabel,
+) {
+    if client
         .delete(DeleteParts::IndexId(
             index_key.as_ref().as_ref(),
             &primary_id.as_ref().to_string(),
@@ -364,7 +375,11 @@ async fn remove(index_key: Arc<IndexKey>, primary_id: PrimaryId, client: Arc<Ope
         )
         .map_err(|err| {
             error!("remove: unable to remove embedding for primary_id {primary_id:?}: {err}");
-        });
+        })
+        .is_ok()
+    {
+        shipping_label.commit();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
