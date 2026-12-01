@@ -8,6 +8,7 @@ use crate::PrimaryKey;
 use crate::Timestamp;
 use crate::metrics::DirtyFlag;
 use prometheus::Histogram;
+use std::mem;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::mpsc;
 
@@ -51,6 +52,7 @@ impl RetrySender {
 struct InfoFullscan {
     primary_key: PrimaryKey,
     timestamp: Timestamp,
+    retry: Retry,
     _guard: mpsc::Sender<()>,
 }
 
@@ -58,6 +60,7 @@ struct InfoFullscan {
 struct InfoCdc {
     primary_key: PrimaryKey,
     timestamp: Timestamp,
+    retry: Retry,
     histogram: Histogram,
 }
 
@@ -110,13 +113,25 @@ pub(crate) struct State {
 #[derive(Debug)]
 pub(crate) struct ShippingLabel(Box<State>);
 
+impl Drop for ShippingLabel {
+    fn drop(&mut self) {
+        let sender = match &self.0.info {
+            Info::Empty => return,
+            Info::Fullscan(info) => info.retry.sender(),
+            Info::Cdc(info) => info.retry.sender(),
+        };
+        let shipping_label = mem::replace(self, Self::empty());
+        sender.send(shipping_label);
+    }
+}
+
 impl ShippingLabel {
-    #[cfg(test)]
     pub(crate) fn empty() -> Self {
         Self(Box::new(State {
             dirty: None,
             info: Info::Empty,
             applied: None,
+            #[cfg(any(test, feature = "test-utils"))]
             in_progress_guard: None,
         }))
     }
@@ -124,6 +139,7 @@ impl ShippingLabel {
     pub(crate) fn fullscan(
         primary_key: PrimaryKey,
         timestamp: Timestamp,
+        retry: Retry,
         _guard: mpsc::Sender<()>,
     ) -> Self {
         Self(Box::new(State {
@@ -131,6 +147,7 @@ impl ShippingLabel {
             info: Info::Fullscan(InfoFullscan {
                 primary_key,
                 timestamp,
+                retry,
                 _guard,
             }),
             applied: None,
@@ -141,6 +158,7 @@ impl ShippingLabel {
 
     pub(crate) fn cdc(
         primary_key: PrimaryKey,
+        retry: Retry,
         histogram: Histogram,
         timestamp: Timestamp,
     ) -> Self {
@@ -149,6 +167,7 @@ impl ShippingLabel {
             info: Info::Cdc(InfoCdc {
                 primary_key,
                 timestamp,
+                retry,
                 histogram,
             }),
             applied: None,

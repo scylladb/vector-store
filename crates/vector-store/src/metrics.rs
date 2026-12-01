@@ -453,6 +453,7 @@ mod tests {
     use crate::Timestamp;
     use crate::db_cdc::READER_FINE;
     use crate::db_cdc::READER_WIDE;
+    use crate::shipping_label::tests::mock_retry;
     use prometheus::Encoder;
     use prometheus::TextEncoder;
     use scylla::value::CqlValue;
@@ -641,6 +642,7 @@ mod tests {
         let histogram = metrics.indexing_lag.with_label_values(&["ks", "idx"]);
         drop(ShippingLabel::cdc(
             primary_key,
+            mock_retry().await,
             histogram.clone(),
             Timestamp::MIN,
         ));

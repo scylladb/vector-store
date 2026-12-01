@@ -24,6 +24,9 @@ use crate::Timestamp;
 use crate::Vector;
 use crate::db_cdc;
 use crate::db_cdc::CdcReaderConfig;
+use crate::db_fetch;
+use crate::db_fetch::DbFetch;
+use crate::db_fetch::DbFetchExt;
 use crate::db_value::DbValue;
 use crate::internals::Internals;
 use crate::invariant_key::InvariantKey;
@@ -242,9 +245,15 @@ pub(crate) async fn new<T: DbDriver>(
     let statements =
         Arc::new(Statements::new(db_driver.clone(), db_session.clone(), metadata.clone()).await?);
 
-    let semaphore = Arc::new(Semaphore::new(concurrency_limit()));
-
     let fetch_permits = Arc::new(Semaphore::new(concurrency_limit()));
+
+    let db_fetch = db_fetch::new(
+        db_driver.clone(),
+        db_session.clone(),
+        &metadata,
+        tx_embeddings.clone(),
+    )
+    .await?;
 
     // Create wide-framed CDC actor
     let cdc_wide = db_cdc::new(
@@ -255,7 +264,7 @@ pub(crate) async fn new<T: DbDriver>(
         internals.clone(),
         metrics.clone(),
         tx_embeddings.clone(),
-        Arc::clone(&semaphore),
+        db_fetch.clone(),
         CdcReaderConfig::Wide,
     );
 
@@ -268,7 +277,7 @@ pub(crate) async fn new<T: DbDriver>(
         internals,
         metrics,
         tx_embeddings.clone(),
-        semaphore,
+        db_fetch.clone(),
         CdcReaderConfig::Fine,
     );
 
@@ -296,10 +305,11 @@ pub(crate) async fn new<T: DbDriver>(
 
             info!("starting full scan on {}", metadata.key());
 
-            let mut initial_scan = Box::pin(
-                Arc::clone(&statements)
-                    .initial_scan(tx_embeddings.clone(), completed_scan_length.clone()),
-            );
+            let mut initial_scan = Box::pin(Arc::clone(&statements).initial_scan(
+                tx_embeddings.clone(),
+                db_fetch,
+                completed_scan_length.clone(),
+            ));
 
             // Initial scan and message processing loop
             let cancel = loop {
@@ -591,7 +601,8 @@ impl<T: DbDriver> Statements<T> {
     /// to send read embeddings into the pipeline.
     async fn initial_scan(
         self: Arc<Self>,
-        tx: mpsc::Sender<(DbIndexedRow, ShippingLabel)>,
+        tx_indexed_row: mpsc::Sender<(DbIndexedRow, ShippingLabel)>,
+        db_fetch: mpsc::Sender<DbFetch>,
         completed_scan_length: Arc<AtomicU64>,
     ) -> anyhow::Result<()> {
         let ranges = self.fullscan_ranges().await?;
@@ -608,7 +619,8 @@ impl<T: DbDriver> Statements<T> {
                         error!("Error during scan of the range ({begin:?}, {end:?}): {err}",);
                     })
             },
-            tx,
+            tx_indexed_row,
+            db_fetch,
             completed_scan_length,
             #[cfg(any(test, feature = "test-utils"))]
             db_driver,
@@ -700,7 +712,7 @@ impl<T: DbDriver> Statements<T> {
             .await?
             .map_ok(move |mut row| {
                 if row.columns.len() != columns_len_expected {
-                    debug!(
+                    error!(
                         "range_scan_stream: bad length of columns: {} != {}",
                         row.columns.len(),
                         columns_len_expected
@@ -735,16 +747,17 @@ impl<T: DbDriver> Statements<T> {
     }
 }
 
-/// Streams the rows of every range into `tx`, limiting the number of concurrently scanned ranges
-/// to `concurrency`. Each row is tagged with an `ShippingLabel::fullscan` guard; a range
-/// contributes its number of tokens to `completed_scan_length` once the pipeline has dropped all
-/// of its guards. The future resolves only after every range has been acknowledged this way.
+/// Streams the rows of every range into `tx_indexed_row`, limiting the number of concurrently
+/// scanned ranges to `concurrency`. Each row is tagged with a `ShippingLabel::fullscan` guard; a
+/// range contributes its number of tokens to `completed_scan_length` once the pipeline has dropped
+/// all of its guards. The future resolves only after every range has been acknowledged this way.
 /// Dropping the returned future aborts in-flight range tasks.
 async fn scan_ranges(
     ranges: impl IntoIterator<Item = (Token, Token)>,
     concurrency: NonZeroUsize,
     rows: impl AsyncFn(Token, Token) -> RangeScanResult,
-    tx: mpsc::Sender<(DbIndexedRow, ShippingLabel)>,
+    tx_indexed_row: mpsc::Sender<(DbIndexedRow, ShippingLabel)>,
+    db_fetch: mpsc::Sender<DbFetch>,
     completed_scan_length: Arc<AtomicU64>,
     #[cfg(any(test, feature = "test-utils"))] db_driver: impl DbDriver,
 ) -> anyhow::Result<()> {
@@ -757,7 +770,8 @@ async fn scan_ranges(
 
         let length = range_length(begin, end);
         let range_rows = rows(begin, end).await?;
-        let tx = tx.clone();
+        let tx_indexed_row = tx_indexed_row.clone();
+        let db_fetch = db_fetch.clone();
         let scan_length = completed_scan_length.clone();
         #[cfg(any(test, feature = "test-utils"))]
         let db_driver = db_driver.clone();
@@ -765,14 +779,20 @@ async fn scan_ranges(
             let (tx_in_progress_guard, mut rx_in_progress_guard) = mpsc::channel(1);
             range_rows
                 .for_each(move |row| {
-                    let tx = tx.clone();
+                    let tx_indexed_row = tx_indexed_row.clone();
                     let tx_in_progress_guard = tx_in_progress_guard.clone();
+                    let db_fetch = db_fetch.clone();
                     #[cfg(any(test, feature = "test-utils"))]
                     let db_driver = db_driver.clone();
                     async move {
+                        let Some(fetch_retry) = db_fetch.reserve_retry().await else {
+                            debug!("Missing FetchRetry for index");
+                            return;
+                        };
                         let shipping_label = ShippingLabel::fullscan(
                             row.primary_key.clone(),
                             row.operation.timestamp(),
+                            fetch_retry,
                             tx_in_progress_guard,
                         );
 
@@ -787,7 +807,7 @@ async fn scan_ranges(
                             }
                         });
 
-                        _ = tx.send((row, shipping_label)).await;
+                        _ = tx_indexed_row.send((row, shipping_label)).await;
                     }
                 })
                 .await;
@@ -1030,6 +1050,7 @@ mod tests {
     use crate::Quantization;
     use crate::SpaceType;
     use crate::db_driver::tests::MockDbDriver;
+    use crate::db_fetch::tests::mock_db_fetch;
     use futures::stream;
     use rstest::rstest;
     use std::assert_matches;
@@ -1510,12 +1531,14 @@ mod tests {
     async fn opens_next_ranges_while_rows_of_open_ranges_are_unacknowledged() {
         const RANGES: usize = 8;
         let (tx, mut rx) = mpsc::channel(1);
+        let (tx_fetch, _) = mock_db_fetch(100);
         let completed = Arc::new(AtomicU64::new(0));
         tokio::spawn(scan_ranges(
             single_token_ranges(RANGES),
             concurrency(2),
             async |begin, _| single_row_range(begin),
             tx,
+            tx_fetch,
             Arc::clone(&completed),
             MockDbDriver,
         ));
@@ -1543,6 +1566,7 @@ mod tests {
             token_range(100, 149),
         ];
         let (tx, rx) = mpsc::channel(1);
+        let (tx_fetch, _) = mock_db_fetch(100);
         let completed = Arc::new(AtomicU64::new(0));
         let consumer = spawn_consumer_acking_immediately(rx);
 
@@ -1551,6 +1575,7 @@ mod tests {
             concurrency(2),
             async |begin, _| single_row_range(begin),
             tx,
+            tx_fetch,
             Arc::clone(&completed),
             MockDbDriver,
         )
@@ -1566,6 +1591,7 @@ mod tests {
     #[tokio::test]
     async fn range_failing_to_open_fails_the_scan() {
         let (tx, rx) = mpsc::channel(1);
+        let (tx_fetch, _) = mock_db_fetch(100);
         let consumer = spawn_consumer_acking_immediately(rx);
 
         let result = scan_ranges(
@@ -1579,6 +1605,7 @@ mod tests {
                 }
             },
             tx,
+            tx_fetch,
             Arc::new(AtomicU64::new(0)),
             MockDbDriver,
         )

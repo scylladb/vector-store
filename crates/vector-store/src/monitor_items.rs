@@ -269,9 +269,13 @@ where
                             DbIndexedOperation::Upsert(values) => upsert(&table, primary_key, values, &key),
                             DbIndexedOperation::Delete(timestamp) => delete(&table, primary_key, timestamp, &key),
                         };
-                        if process_operations(operations, &index, &mut in_flight, shipping_label, &metrics, &key).await.is_dead() {
-                            error!("Index for {key:?} disappeared while processing a row");
-                            break;
+                        if operations.is_empty() {
+                            shipping_label.commit();
+                        } else {
+                            if process_operations(operations, &index, &mut in_flight, shipping_label, &metrics, &key).await.is_dead() {
+                                error!("Index for {key:?} disappeared while processing a row");
+                                break;
+                            }
                         }
                     }
                     _ = rx.recv() => { }
@@ -325,7 +329,6 @@ async fn process_operations<I: IndexDispatch>(
     metrics: &Metrics,
     index_key: &IndexKey,
 ) -> IndexStatus {
-    let shipping_label = &mut shipping_label;
     for operation in operations.into_iter() {
         match operation {
             Operation::AddVector {
@@ -442,6 +445,7 @@ mod tests {
     use crate::Timestamp;
     use crate::Timestamped;
     use crate::metrics::Metrics;
+    use crate::shipping_label::tests::mock_retry;
     use crate::table::MockTableModify;
     use crate::vs_index::VsIndexModify;
     use anyhow::anyhow;
@@ -592,7 +596,7 @@ mod tests {
                     primary_key: primary_key.clone(),
                     operation: DbIndexedOperation::Upsert(values),
                 },
-                ShippingLabel::fullscan(primary_key, timestamp, tx_progress),
+                ShippingLabel::fullscan(primary_key, timestamp, mock_retry().await, tx_progress),
             ))
             .await
             .unwrap();
@@ -666,6 +670,7 @@ mod tests {
                 },
                 ShippingLabel::cdc(
                     primary_key,
+                    mock_retry().await,
                     metrics.indexing_lag.with_label_values(&["vector", "store"]),
                     Timestamp::now(),
                 ),
