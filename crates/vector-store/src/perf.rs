@@ -28,3 +28,14 @@ pub(crate) fn channel_size() -> NonZeroUsize {
         .checked_mul(CHANNEL_SIZE_PER_WORKER)
         .unwrap_or_else(|| NonZeroUsize::new(1).unwrap())
 }
+
+pub(crate) fn rows_in_flow() -> NonZeroUsize {
+    const FACTOR: NonZeroUsize = NonZeroUsize::new(3).unwrap();
+    // count actors: monitor_items + index + worker
+    const NR_OF_CHANNELS: NonZeroUsize = NonZeroUsize::new(3).unwrap();
+    num_workers()
+        .checked_mul(NR_OF_CHANNELS)
+        .unwrap_or_else(|| NonZeroUsize::new(1).unwrap())
+        .checked_mul(FACTOR)
+        .unwrap_or_else(|| NonZeroUsize::new(1).unwrap())
+}

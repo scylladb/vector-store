@@ -9,6 +9,7 @@ mod cql_types;
 mod db;
 mod db_cdc;
 mod db_driver;
+mod db_fetch;
 mod db_index;
 mod db_value;
 mod distance;
