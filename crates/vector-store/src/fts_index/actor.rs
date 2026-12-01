@@ -3,10 +3,10 @@
  * SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
  */
 
-use crate::AsyncInProgress;
 use crate::IndexKey;
 use crate::Limit;
 use crate::PrimaryKey;
+use crate::ShippingLabel;
 use crate::table::PrimaryId;
 use crate::vs_index::CountR;
 use tokio::sync::mpsc;
@@ -29,11 +29,11 @@ pub(crate) enum FtsIndex {
     AddDocument {
         primary_id: PrimaryId,
         document: String,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     },
     RemoveDocument {
         primary_id: PrimaryId,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     },
     Count {
         index_key: IndexKey,
@@ -62,12 +62,12 @@ pub(crate) trait FtsIndexExt {
         &self,
         primary_id: PrimaryId,
         document: String,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) -> anyhow::Result<()>;
     async fn remove_document(
         &self,
         primary_id: PrimaryId,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) -> anyhow::Result<()>;
     async fn count(&self, index_key: IndexKey) -> CountR;
     async fn search(&self, index_key: IndexKey, query: String, limit: Limit) -> FtsSearchR;
@@ -85,13 +85,13 @@ impl FtsIndexExt for mpsc::Sender<FtsIndex> {
         &self,
         primary_id: PrimaryId,
         document: String,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) -> anyhow::Result<()> {
         Ok(self
             .send(FtsIndex::AddDocument {
                 primary_id,
                 document,
-                in_progress,
+                shipping_label,
             })
             .await?)
     }
@@ -99,12 +99,12 @@ impl FtsIndexExt for mpsc::Sender<FtsIndex> {
     async fn remove_document(
         &self,
         primary_id: PrimaryId,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) -> anyhow::Result<()> {
         Ok(self
             .send(FtsIndex::RemoveDocument {
                 primary_id,
-                in_progress,
+                shipping_label,
             })
             .await?)
     }

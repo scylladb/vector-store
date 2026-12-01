@@ -3,10 +3,10 @@
  * SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
  */
 
-use crate::AsyncInProgress;
 use crate::IndexKey;
 use crate::Limit;
 use crate::PrimaryKey;
+use crate::ShippingLabel;
 use crate::table::PrimaryId;
 use crate::vs_index::CountR;
 use tokio::sync::mpsc;
@@ -18,11 +18,11 @@ pub(crate) enum PatternIndex {
     AddDocument {
         primary_id: PrimaryId,
         document: String,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     },
     RemoveDocument {
         primary_id: PrimaryId,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     },
     Count {
         index_key: IndexKey,
@@ -41,12 +41,12 @@ pub(crate) trait PatternIndexExt {
         &self,
         primary_id: PrimaryId,
         document: String,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) -> anyhow::Result<()>;
     async fn remove_document(
         &self,
         primary_id: PrimaryId,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) -> anyhow::Result<()>;
     async fn count(&self, index_key: IndexKey) -> CountR;
     async fn like(&self, index_key: IndexKey, pattern: String, limit: Limit) -> PatternLikeR;
@@ -57,13 +57,13 @@ impl PatternIndexExt for mpsc::Sender<PatternIndex> {
         &self,
         primary_id: PrimaryId,
         document: String,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) -> anyhow::Result<()> {
         Ok(self
             .send(PatternIndex::AddDocument {
                 primary_id,
                 document,
-                in_progress,
+                shipping_label,
             })
             .await?)
     }
@@ -71,12 +71,12 @@ impl PatternIndexExt for mpsc::Sender<PatternIndex> {
     async fn remove_document(
         &self,
         primary_id: PrimaryId,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) -> anyhow::Result<()> {
         Ok(self
             .send(PatternIndex::RemoveDocument {
                 primary_id,
-                in_progress,
+                shipping_label,
             })
             .await?)
     }

@@ -4,7 +4,6 @@
  */
 
 use crate::Analyzer;
-use crate::AsyncInProgress;
 use crate::CaseSensitive;
 use crate::ColumnName;
 use crate::Config;
@@ -30,6 +29,7 @@ use crate::NonemptyArc;
 use crate::NonemptyIteratorExt;
 use crate::Positions;
 use crate::Quantization;
+use crate::ShippingLabel;
 use crate::SpaceType;
 use crate::TableName;
 use crate::cql_types;
@@ -74,7 +74,7 @@ use uuid::Uuid;
 
 type GetDbIndexR = anyhow::Result<(
     mpsc::Sender<DbIndex>,
-    mpsc::Receiver<(DbIndexedRow, AsyncInProgress)>,
+    mpsc::Receiver<(DbIndexedRow, ShippingLabel)>,
 )>;
 pub(crate) type LatestSchemaVersionR = anyhow::Result<Uuid>;
 type GetIndexesR = anyhow::Result<(Vec<DbCustomIndex>, Vec<DbUnsupportedIndex>)>;

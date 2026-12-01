@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
  */
 
-use crate::AsyncInProgress;
 use crate::Config;
 use crate::DbDriver;
 use crate::DbIndexedRow;
@@ -11,6 +10,7 @@ use crate::IndexMetadata;
 use crate::IndexName;
 use crate::KeyspaceName;
 use crate::Metrics;
+use crate::ShippingLabel;
 use crate::db_cdc::READER_FINE;
 use crate::db_cdc::READER_WIDE;
 use crate::db_cdc::checkpoint_saver::MetricsCheckpointSaver;
@@ -113,7 +113,7 @@ pub(crate) fn new<T: DbDriver>(
     metadata: IndexMetadata,
     internals: mpsc::Sender<Internals>,
     metrics: Arc<Metrics>,
-    tx_embeddings: mpsc::Sender<(DbIndexedRow, AsyncInProgress)>,
+    tx_embeddings: mpsc::Sender<(DbIndexedRow, ShippingLabel)>,
     semaphore: Arc<Semaphore>,
     config: CdcReaderConfig,
 ) -> mpsc::Sender<DbCdc> {
@@ -293,7 +293,7 @@ impl<T: DbDriver> CdcReaderState<T> {
         params: CdcReaderParams,
         session: &T::Session,
         metadata: &IndexMetadata,
-        tx_embeddings: &mpsc::Sender<(DbIndexedRow, AsyncInProgress)>,
+        tx_embeddings: &mpsc::Sender<(DbIndexedRow, ShippingLabel)>,
         internals: &mpsc::Sender<Internals>,
     ) {
         self.stop().await;
@@ -348,7 +348,7 @@ impl<T: DbDriver> CdcReaderState<T> {
         session: Option<T::Session>,
         config_rx: &watch::Receiver<Arc<Config>>,
         metadata: &IndexMetadata,
-        tx_embeddings: &mpsc::Sender<(DbIndexedRow, AsyncInProgress)>,
+        tx_embeddings: &mpsc::Sender<(DbIndexedRow, ShippingLabel)>,
         internals: &mpsc::Sender<Internals>,
     ) {
         match session {
@@ -384,7 +384,7 @@ impl<T: DbDriver> CdcReaderState<T> {
         session: Option<T::Session>,
         config_rx: &watch::Receiver<Arc<Config>>,
         metadata: &IndexMetadata,
-        tx_embeddings: &mpsc::Sender<(DbIndexedRow, AsyncInProgress)>,
+        tx_embeddings: &mpsc::Sender<(DbIndexedRow, ShippingLabel)>,
         internals: &mpsc::Sender<Internals>,
     ) {
         if let Some(session) = session {
@@ -451,7 +451,7 @@ async fn create_cdc_reader<T: DbDriver>(
     db_driver: T,
     session: T::Session,
     metadata: IndexMetadata,
-    tx_embeddings: mpsc::Sender<(DbIndexedRow, AsyncInProgress)>,
+    tx_embeddings: mpsc::Sender<(DbIndexedRow, ShippingLabel)>,
     semaphore: Arc<Semaphore>,
     metrics: Arc<Metrics>,
     reader_name: &str,

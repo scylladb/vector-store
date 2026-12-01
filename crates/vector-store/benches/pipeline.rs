@@ -479,7 +479,7 @@ fn fullscan_insert(c: &mut Criterion) {
                         let tx = tx.clone();
                         let pk = next_pk.fetch_add(1, Ordering::Relaxed);
                         async move {
-                            let mut rx_in_progress = guards.insert(pk);
+                            let mut rx_in_progress_guard = guards.insert(pk);
                             let request = (
                                 vec![(CqlValue::BigInt(pk))],
                                 Some(vec![it as f32; DIMENSIONS].into()),
@@ -488,7 +488,7 @@ fn fullscan_insert(c: &mut Criterion) {
                             let start = Instant::now();
                             tx.send(request).await.unwrap();
                             // wait until in-progress marker is dropped
-                            while rx_in_progress.recv().await.is_some() {}
+                            while rx_in_progress_guard.recv().await.is_some() {}
                             start.elapsed()
                         }
                     })
@@ -546,7 +546,7 @@ fn search(c: &mut Criterion) {
                 let (_config_tx, config_rx) = watch::channel(default_config().await);
                 let (_server, client) = run_vector_store(config_rx, db.clone()).await;
 
-                let (tx_in_progress, mut rx_in_progress) = Guard::receiver(&db);
+                let (tx_in_progress_guard, mut rx_in_progress_guard) = Guard::receiver(&db);
                 for it in 0..100000 {
                     tx.send((
                         vec![(CqlValue::BigInt(it))],
@@ -557,8 +557,8 @@ fn search(c: &mut Criterion) {
                     .unwrap();
                 }
                 // wait until all in-progress markers are dropped
-                drop(tx_in_progress);
-                while rx_in_progress.recv().await.is_some() {}
+                drop(tx_in_progress_guard);
+                while rx_in_progress_guard.recv().await.is_some() {}
 
                 drop(tx);
                 let keyspace_name = index_metadata.keyspace_name.clone().into();
@@ -688,13 +688,13 @@ fn cdc_insert(c: &mut Criterion) {
                         let tx = tx.clone();
                         let pk = next_pk.fetch_add(1, Ordering::Relaxed);
                         async move {
-                            let mut rx_in_progress = guards.insert(pk);
+                            let mut rx_in_progress_guard = guards.insert(pk);
                             let request =
                                 (vec![(CqlValue::BigInt(pk))], OperationType::RowUpdate, 1);
                             let start = Instant::now();
                             tx.send(request).await.unwrap();
                             // wait until in-progress marker is dropped
-                            while rx_in_progress.recv().await.is_some() {}
+                            while rx_in_progress_guard.recv().await.is_some() {}
                             start.elapsed()
                         }
                     })
@@ -758,7 +758,7 @@ fn cdc_update(c: &mut Criterion) {
                 let (_config_tx, config_rx) = watch::channel(default_config().await);
                 let (_server, client) = run_vector_store(config_rx, db.clone()).await;
 
-                let (tx_in_progress, mut rx_in_progress) = Guard::receiver(&db);
+                let (tx_in_progress_guard, mut rx_in_progress_guard) = Guard::receiver(&db);
                 for it in 0..INDEX_SIZE {
                     tx_fullscan
                         .send((
@@ -770,8 +770,8 @@ fn cdc_update(c: &mut Criterion) {
                         .unwrap();
                 }
                 // wait until all in-progress markers are dropped
-                drop(tx_in_progress);
-                while rx_in_progress.recv().await.is_some() {}
+                drop(tx_in_progress_guard);
+                while rx_in_progress_guard.recv().await.is_some() {}
 
                 drop(tx_fullscan);
                 let keyspace_name = index_metadata.keyspace_name.clone().into();
@@ -810,7 +810,7 @@ fn cdc_update(c: &mut Criterion) {
                         let max_pk = (concurrency_no + 1) * INDEX_SIZE / concurrency;
                         async move {
                             let id = rand::random_range(min_pk..max_pk) as i64;
-                            let mut rx_in_progress = guards.insert(id);
+                            let mut rx_in_progress_guard = guards.insert(id);
                             let timestamp = next_timestamp.fetch_add(1, Ordering::Relaxed);
                             let start = Instant::now();
                             tx_cdc
@@ -822,7 +822,7 @@ fn cdc_update(c: &mut Criterion) {
                                 .await
                                 .unwrap();
                             // wait until the in-progress marker is dropped
-                            while rx_in_progress.recv().await.is_some() {}
+                            while rx_in_progress_guard.recv().await.is_some() {}
                             start.elapsed()
                         }
                     })
@@ -886,7 +886,7 @@ fn cdc_delete(c: &mut Criterion) {
                 let (_config_tx, config_rx) = watch::channel(default_config().await);
                 let (_server, client) = run_vector_store(config_rx, db.clone()).await;
 
-                let (tx_in_progress, mut rx_in_progress) = Guard::receiver(&db);
+                let (tx_in_progress_guard, mut rx_in_progress_guard) = Guard::receiver(&db);
                 for it in 0..INDEX_SIZE {
                     tx_fullscan
                         .send((
@@ -898,8 +898,8 @@ fn cdc_delete(c: &mut Criterion) {
                         .unwrap();
                 }
                 // wait until all in-progress markers are dropped
-                drop(tx_in_progress);
-                while rx_in_progress.recv().await.is_some() {}
+                drop(tx_in_progress_guard);
+                while rx_in_progress_guard.recv().await.is_some() {}
 
                 drop(tx_fullscan);
                 let keyspace_name = index_metadata.keyspace_name.clone().into();
@@ -936,7 +936,7 @@ fn cdc_delete(c: &mut Criterion) {
                         async move {
                             let timestamp = next_timestamp.fetch_add(1, Ordering::Relaxed);
                             let id = timestamp as i64;
-                            let mut rx_in_progress = guards.insert(id);
+                            let mut rx_in_progress_guard = guards.insert(id);
                             let start = Instant::now();
                             tx_cdc
                                 .send((
@@ -947,7 +947,7 @@ fn cdc_delete(c: &mut Criterion) {
                                 .await
                                 .unwrap();
                             // wait until the in-progress marker is dropped
-                            while rx_in_progress.recv().await.is_some() {}
+                            while rx_in_progress_guard.recv().await.is_some() {}
                             start.elapsed()
                         }
                     })
@@ -1015,7 +1015,7 @@ fn search_while_updating(c: &mut Criterion) {
                 let (config_tx, config_rx) = watch::channel(default_config().await);
                 let (_server, client) = run_vector_store(config_rx, db.clone()).await;
 
-                let (tx_in_progress, mut rx_in_progress) = Guard::receiver(&db);
+                let (tx_in_progress_guard, mut rx_in_progress_guard) = Guard::receiver(&db);
                 for it in 0..INDEX_SIZE {
                     tx_fullscan
                         .send((
@@ -1027,8 +1027,8 @@ fn search_while_updating(c: &mut Criterion) {
                         .unwrap();
                 }
                 // wait until all in-progress markers are dropped
-                drop(tx_in_progress);
-                while rx_in_progress.recv().await.is_some() {}
+                drop(tx_in_progress_guard);
+                while rx_in_progress_guard.recv().await.is_some() {}
 
                 let keyspace_name = index_metadata.keyspace_name.clone().into();
                 let index_name = index_metadata.index_name.clone().into();
@@ -1037,7 +1037,7 @@ fn search_while_updating(c: &mut Criterion) {
                 wait_until_index_is_ready(&client, &keyspace_name, &index_name).await;
 
                 // run updates in the background while searching
-                let (tx_in_progress, mut rx_in_progress) = Guard::receiver(&db);
+                let (tx_in_progress_guard, mut rx_in_progress_guard) = Guard::receiver(&db);
                 let cdc_task = tokio::spawn(async move {
                     let mut next_timestamp = 0;
                     while Arc::clone(&notify_stop).notified().now_or_never().is_none() {
@@ -1057,8 +1057,8 @@ fn search_while_updating(c: &mut Criterion) {
                         }
                     }
                     // wait until all in-progress markers are dropped
-                    drop(tx_in_progress);
-                    while rx_in_progress.recv().await.is_some() {}
+                    drop(tx_in_progress_guard);
+                    while rx_in_progress_guard.recv().await.is_some() {}
                 });
                 let (bg_task, bg_stop) =
                     run_search_in_background(db.clone(), client.clone(), bg_concurrency).await;
@@ -1167,7 +1167,7 @@ fn search_while_inserting(c: &mut Criterion) {
                 wait_until_index_is_ready(&client, &keyspace_name, &index_name).await;
 
                 // run inserts in the background while searching
-                let (tx_in_progress, mut rx_in_progress) = Guard::receiver(&db);
+                let (tx_in_progress_guard, mut rx_in_progress_guard) = Guard::receiver(&db);
                 let cdc_task = tokio::spawn(async move {
                     let pk = Arc::new(AtomicI64::new(0));
                     while Arc::clone(&notify_stop).notified().now_or_never().is_none() {
@@ -1181,8 +1181,8 @@ fn search_while_inserting(c: &mut Criterion) {
                         }
                     }
                     // wait until all in-progress markers are dropped
-                    drop(tx_in_progress);
-                    while rx_in_progress.recv().await.is_some() {}
+                    drop(tx_in_progress_guard);
+                    while rx_in_progress_guard.recv().await.is_some() {}
                 });
                 let (bg_task, bg_stop) =
                     run_search_in_background(db.clone(), client.clone(), bg_concurrency).await;
@@ -1288,7 +1288,7 @@ fn search_while_deleting(c: &mut Criterion) {
                 let (_server, client) = run_vector_store(config_rx, db.clone()).await;
 
                 // build the index with a fullscan before starting the benchmark
-                let (tx_in_progress, mut rx_in_progress) = Guard::receiver(&db);
+                let (tx_in_progress_guard, mut rx_in_progress_guard) = Guard::receiver(&db);
                 for it in 0..INDEX_SIZE {
                     tx_fullscan
                         .send((
@@ -1300,8 +1300,8 @@ fn search_while_deleting(c: &mut Criterion) {
                         .unwrap();
                 }
                 // wait until all in-progress markers are dropped
-                drop(tx_in_progress);
-                while rx_in_progress.recv().await.is_some() {}
+                drop(tx_in_progress_guard);
+                while rx_in_progress_guard.recv().await.is_some() {}
 
                 let keyspace_name = index_metadata.keyspace_name.clone().into();
                 let index_name = index_metadata.index_name.clone().into();
@@ -1310,7 +1310,7 @@ fn search_while_deleting(c: &mut Criterion) {
                 wait_until_index_is_ready(&client, &keyspace_name, &index_name).await;
 
                 // run removes in the background while searching
-                let (tx_in_progress, mut rx_in_progress) = Guard::receiver(&db);
+                let (tx_in_progress_guard, mut rx_in_progress_guard) = Guard::receiver(&db);
                 let cdc_task = tokio::spawn(async move {
                     let mut next_timestamp = 2;
                     while Arc::clone(&notify_stop).notified().now_or_never().is_none() {
@@ -1330,8 +1330,8 @@ fn search_while_deleting(c: &mut Criterion) {
                         }
                     }
                     // wait until all in-progress markers are dropped
-                    drop(tx_in_progress);
-                    while rx_in_progress.recv().await.is_some() {}
+                    drop(tx_in_progress_guard);
+                    while rx_in_progress_guard.recv().await.is_some() {}
                 });
                 let (bg_task, bg_stop) =
                     run_search_in_background(db.clone(), client.clone(), bg_concurrency).await;
@@ -1452,7 +1452,7 @@ async fn run_search_in_background(
         None,
     );
 
-    let (tx_in_progress, mut rx_in_progress) = Guard::receiver(&db);
+    let (tx_in_progress_guard, mut rx_in_progress_guard) = Guard::receiver(&db);
     tx_fullscan
         .send((
             vec![(CqlValue::BigInt(1i64))],
@@ -1462,8 +1462,8 @@ async fn run_search_in_background(
         .await
         .unwrap();
     // wait until all in-progress markers are dropped
-    drop(tx_in_progress);
-    while rx_in_progress.recv().await.is_some() {}
+    drop(tx_in_progress_guard);
+    while rx_in_progress_guard.recv().await.is_some() {}
 
     let keyspace_name = index_metadata.keyspace_name.clone().into();
     let index_name = index_metadata.index_name.clone().into();

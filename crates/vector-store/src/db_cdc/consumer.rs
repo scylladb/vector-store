@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
  */
 
-use crate::AsyncInProgress;
 use crate::ColumnName;
 use crate::DbDriver;
 use crate::DbIndexedOperation;
@@ -14,6 +13,7 @@ use crate::IndexMetadata;
 use crate::Metrics;
 use crate::NonemptyArc;
 use crate::PrimaryKey;
+use crate::ShippingLabel;
 use crate::Timestamp;
 use crate::db_index;
 use anyhow::anyhow;
@@ -51,7 +51,7 @@ struct CdcConsumerData<T: DbDriver> {
     /// See Statements::alternator_decode_types in db_index.rs.
     alternator_decode_types: Box<[Option<NativeType>]>,
     kind: IndexKind,
-    tx: mpsc::Sender<(DbIndexedRow, AsyncInProgress)>,
+    tx: mpsc::Sender<(DbIndexedRow, ShippingLabel)>,
     metrics: Arc<Metrics>,
     semaphore: Arc<Semaphore>,
 }
@@ -68,7 +68,7 @@ impl<T: DbDriver> CdcConsumerData<T> {
             .execute_fetch_row(&self.session, &self.st_select_values, &primary_key)
             .await?;
 
-        let async_in_progress = AsyncInProgress::cdc(
+        let shipping_label = ShippingLabel::cdc(
             self.metrics.indexing_lag.with_label_values(&[
                 self.index_key.keyspace().as_ref(),
                 self.index_key.index().as_ref(),
@@ -77,7 +77,7 @@ impl<T: DbDriver> CdcConsumerData<T> {
         );
 
         #[cfg(feature = "in-progress")]
-        let async_in_progress = async_in_progress
+        let shipping_label = shipping_label
             .with_in_progress_guard(self.db_driver.make_in_progress_guard(&primary_key));
 
         let Some(row) = rows_result else {
@@ -89,7 +89,7 @@ impl<T: DbDriver> CdcConsumerData<T> {
                         primary_key,
                         operation: DbIndexedOperation::Delete(timestamp),
                     },
-                    async_in_progress,
+                    shipping_label,
                 ))
                 .await;
             return Ok(());
@@ -123,7 +123,7 @@ impl<T: DbDriver> CdcConsumerData<T> {
                     primary_key,
                     operation: DbIndexedOperation::Upsert(values),
                 },
-                async_in_progress,
+                shipping_label,
             ))
             .await;
         Ok(())
@@ -167,7 +167,7 @@ impl<T: DbDriver> CdcConsumer<T> {
             primary_key: self.primary_key.iter().cloned().collect(),
             operation: DbIndexedOperation::Delete(self.timestamp),
         };
-        let async_in_progress = AsyncInProgress::cdc(
+        let shipping_label = ShippingLabel::cdc(
             self.consumer_data.metrics.indexing_lag.with_label_values(&[
                 self.consumer_data.index_key.keyspace().as_ref(),
                 self.consumer_data.index_key.index().as_ref(),
@@ -176,13 +176,13 @@ impl<T: DbDriver> CdcConsumer<T> {
         );
 
         #[cfg(feature = "in-progress")]
-        let async_in_progress = async_in_progress.with_in_progress_guard(
+        let shipping_label = shipping_label.with_in_progress_guard(
             self.consumer_data
                 .db_driver
                 .make_in_progress_guard(&row.primary_key),
         );
 
-        let _ = self.consumer_data.tx.send((row, async_in_progress)).await;
+        let _ = self.consumer_data.tx.send((row, shipping_label)).await;
     }
 }
 
@@ -264,7 +264,7 @@ impl<T: DbDriver> CdcConsumerFactory<T> {
         session: T::Session,
         metadata: &IndexMetadata,
         metrics: Arc<Metrics>,
-        tx: mpsc::Sender<(DbIndexedRow, AsyncInProgress)>,
+        tx: mpsc::Sender<(DbIndexedRow, ShippingLabel)>,
         semaphore: Arc<Semaphore>,
     ) -> anyhow::Result<Self> {
         let cluster = db_driver.cluster(&session);

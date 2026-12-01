@@ -287,12 +287,12 @@ async fn process(
         Message::Modify(VsIndexModify::AddVector {
             primary_id,
             embedding,
-            in_progress: _in_progress,
+            shipping_label: _shipping_label,
             ..
         }) => add(index_key, primary_id, &embedding, client).await,
         Message::Modify(VsIndexModify::RemoveVector {
             primary_id,
-            in_progress: _in_progress,
+            shipping_label: _shipping_label,
             ..
         }) => remove(index_key, primary_id, client).await,
         Message::Search(VsIndexSearch::Ann {

@@ -3,13 +3,13 @@
  * SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
  */
 
-use crate::AsyncInProgress;
 use crate::ColumnName;
 use crate::Distance;
 use crate::Filter;
 use crate::IndexKey;
 use crate::Limit;
 use crate::PrimaryKey;
+use crate::ShippingLabel;
 use crate::Vector;
 use crate::table::PartitionId;
 use crate::table::PrimaryId;
@@ -46,12 +46,12 @@ pub enum VsIndexModify {
         partition_id: PartitionId,
         primary_id: PrimaryId,
         embedding: Vector,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     },
     RemoveVector {
         partition_id: PartitionId,
         primary_id: PrimaryId,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     },
     RemovePartition {
         partition_id: PartitionId,
@@ -91,13 +91,13 @@ pub(crate) trait VsIndexModifyExt {
         partition_id: PartitionId,
         primary_id: PrimaryId,
         embedding: Vector,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) -> anyhow::Result<()>;
     async fn remove_vector(
         &self,
         partition_id: PartitionId,
         primary_id: PrimaryId,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) -> anyhow::Result<()>;
     async fn remove_partition(&self, partition_id: PartitionId) -> anyhow::Result<()>;
 }
@@ -128,14 +128,14 @@ impl VsIndexModifyExt for mpsc::Sender<VsIndexModify> {
         partition_id: PartitionId,
         primary_id: PrimaryId,
         embedding: Vector,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) -> anyhow::Result<()> {
         Ok(self
             .send(VsIndexModify::AddVector {
                 partition_id,
                 primary_id,
                 embedding,
-                in_progress,
+                shipping_label,
             })
             .await?)
     }
@@ -145,13 +145,13 @@ impl VsIndexModifyExt for mpsc::Sender<VsIndexModify> {
         &self,
         partition_id: PartitionId,
         primary_id: PrimaryId,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) -> anyhow::Result<()> {
         Ok(self
             .send(VsIndexModify::RemoveVector {
                 partition_id,
                 primary_id,
-                in_progress,
+                shipping_label,
             })
             .await?)
     }

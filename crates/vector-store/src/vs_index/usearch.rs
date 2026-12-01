@@ -1033,7 +1033,7 @@ fn process<I, T>(
         Message::Modify(VsIndexModify::AddVector {
             primary_id,
             embedding,
-            in_progress: _in_progress,
+            shipping_label: _shipping_label,
             ..
         }) => add(partition, primary_id, &embedding, &size),
 
@@ -1074,7 +1074,7 @@ fn process<I, T>(
 
         Message::Modify(VsIndexModify::RemoveVector {
             primary_id,
-            in_progress: _in_progress,
+            shipping_label: _shipping_label,
             ..
         }) => remove(partition, primary_id, &size),
 
@@ -1343,9 +1343,9 @@ fn f32_to_b1x8(f32_vec: &[f32]) -> Vec<b1x8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::AsyncInProgress;
     use crate::Config;
     use crate::IndexKey;
+    use crate::ShippingLabel;
     use crate::memory;
     use crate::table::IndexIdGenerator;
     use crate::table::MockTableSearch;
@@ -1381,7 +1381,7 @@ mod tests {
                             partition_id,
                             id.into(),
                             vec![0.0f32; dimensions.get()].into(),
-                            AsyncInProgress::none(),
+                            ShippingLabel::none(),
                         )
                         .await
                         .unwrap();
@@ -1462,7 +1462,7 @@ mod tests {
                 partition_id,
                 1.into(),
                 vec![1., 1., 1.].into(),
-                AsyncInProgress::none(),
+                ShippingLabel::none(),
             )
             .await
             .unwrap();
@@ -1471,7 +1471,7 @@ mod tests {
                 partition_id,
                 2.into(),
                 vec![2., -2., 2.].into(),
-                AsyncInProgress::none(),
+                ShippingLabel::none(),
             )
             .await
             .unwrap();
@@ -1480,7 +1480,7 @@ mod tests {
                 partition_id,
                 3.into(),
                 vec![3., 3., 3.].into(),
-                AsyncInProgress::none(),
+                ShippingLabel::none(),
             )
             .await
             .unwrap();
@@ -1524,7 +1524,7 @@ mod tests {
         assert_eq!(primary_keys.first().unwrap(), &[CqlValue::Int(2)].into());
 
         modify
-            .remove_vector(partition_id, 3.into(), AsyncInProgress::none())
+            .remove_vector(partition_id, 3.into(), ShippingLabel::none())
             .await
             .unwrap();
         wait_for_count(&search, index_key.clone(), 2).await.unwrap();
@@ -1533,7 +1533,7 @@ mod tests {
                 partition_id,
                 3.into(),
                 vec![2.1, -2.1, 2.1].into(),
-                AsyncInProgress::none(),
+                ShippingLabel::none(),
             )
             .await
             .unwrap();
@@ -1569,7 +1569,7 @@ mod tests {
         .unwrap();
 
         modify
-            .remove_vector(partition_id, 3.into(), AsyncInProgress::none())
+            .remove_vector(partition_id, 3.into(), ShippingLabel::none())
             .await
             .unwrap();
 
@@ -1625,7 +1625,7 @@ mod tests {
                 partition_id,
                 1.into(),
                 vector.clone().into(),
-                AsyncInProgress::none(),
+                ShippingLabel::none(),
             )
             .await
             .unwrap();
@@ -1819,7 +1819,7 @@ mod tests {
                 partition_id,
                 1.into(),
                 vec![1., 1., 1.].into(),
-                AsyncInProgress::none(),
+                ShippingLabel::none(),
             )
             .await
             .unwrap();
@@ -1839,7 +1839,7 @@ mod tests {
                 partition_id,
                 1.into(),
                 vec![1., 1., 1.].into(),
-                AsyncInProgress::none(),
+                ShippingLabel::none(),
             )
             .await
             .unwrap();

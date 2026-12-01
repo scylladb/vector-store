@@ -3,12 +3,36 @@
  * SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
  */
 
+use super::actor::FtsHighlightR;
+use super::actor::FtsIndex;
+use super::actor::FtsSearchR;
+use super::actor::FtsStats;
+use super::actor::FtsStatsR;
+use super::regex::check_regexes;
+use crate::Analyzer;
+use crate::IndexKey;
+use crate::Limit;
+use crate::Positions;
+use crate::QueryError;
+use crate::fts_index::factory::FtsIndexConfiguration;
+use crate::fts_index::factory::FtsIndexFactory;
+use crate::memory::Memory;
+use crate::perf;
+use crate::table::PrimaryId;
+use crate::table::Table;
+use crate::table::TableSearch;
+use crate::tantivy::COMMIT_INTERVAL;
+use crate::tantivy::Index;
+use crate::tantivy::Indexes;
+use crate::tantivy::MAX_UNCOMMITTED_THRESHOLD;
+use crate::tantivy::build_schema;
+use crate::worker::Worker;
+use crate::worker::WorkerExt;
+use anyhow::anyhow;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::RwLock;
 use std::time::Duration;
-
-use anyhow::anyhow;
 use tantivy::collector::TopDocs;
 use tantivy::query::QueryParser;
 use tantivy::query::QueryParserError;
@@ -30,33 +54,6 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tracing::debug;
 use tracing::warn;
-
-use crate::Analyzer;
-use crate::IndexKey;
-use crate::Limit;
-use crate::Positions;
-use crate::QueryError;
-use crate::fts_index::factory::FtsIndexConfiguration;
-use crate::fts_index::factory::FtsIndexFactory;
-use crate::memory::Memory;
-use crate::perf;
-use crate::table::PrimaryId;
-use crate::table::Table;
-use crate::table::TableSearch;
-use crate::tantivy::COMMIT_INTERVAL;
-use crate::tantivy::Index;
-use crate::tantivy::Indexes;
-use crate::tantivy::MAX_UNCOMMITTED_THRESHOLD;
-use crate::tantivy::build_schema;
-use crate::worker::Worker;
-use crate::worker::WorkerExt;
-
-use super::actor::FtsHighlightR;
-use super::actor::FtsIndex;
-use super::actor::FtsSearchR;
-use super::actor::FtsStats;
-use super::actor::FtsStatsR;
-use super::regex::check_regexes;
 
 pub(crate) struct TantivyIndexFactory {
     worker: async_channel::Sender<Worker>,
@@ -383,15 +380,15 @@ pub(crate) fn new(
                         FtsIndex::AddDocument {
                             primary_id,
                             document,
-                            in_progress,
+                            shipping_label,
                         } => {
-                            indexes.add_document(primary_id, document, in_progress).await;
+                            indexes.add_document(primary_id, document, shipping_label).await;
                         }
                         FtsIndex::RemoveDocument {
                             primary_id,
-                            in_progress,
+                            shipping_label,
                         } => {
-                            indexes.remove_document(primary_id, in_progress).await;
+                            indexes.remove_document(primary_id, shipping_label).await;
                         }
                         FtsIndex::Count { tx, index_key, .. } => {
                             _ = tx.send(Ok(indexes.count(&index_key)));
@@ -463,8 +460,8 @@ pub(crate) fn new(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::AsyncInProgress;
     use crate::PrimaryKey;
+    use crate::ShippingLabel;
     use crate::memory::Allocate;
     use crate::table::MockTableSearch;
     use crate::tantivy::test_support::make_index_key;
@@ -515,11 +512,7 @@ mod tests {
     async fn add_doc(sender: &mpsc::Sender<FtsIndex>, primary: u64, content: &str) {
         let (tx, mut rx) = mpsc::channel(1);
         sender
-            .add_document(
-                primary.into(),
-                content.into(),
-                AsyncInProgress::fullscan(tx),
-            )
+            .add_document(primary.into(), content.into(), ShippingLabel::fullscan(tx))
             .await
             .unwrap();
         rx.recv().await;
@@ -528,7 +521,7 @@ mod tests {
     async fn rm_doc(sender: &mpsc::Sender<FtsIndex>, primary: u64) {
         let (tx, mut rx) = mpsc::channel(1);
         sender
-            .remove_document(primary.into(), AsyncInProgress::fullscan(tx))
+            .remove_document(primary.into(), ShippingLabel::fullscan(tx))
             .await
             .unwrap();
         rx.recv().await;
@@ -557,7 +550,7 @@ mod tests {
                 .add_document(
                     (segment * docs_per_segment + doc).into(),
                     format!("segment {segment} document {doc} body text"),
-                    AsyncInProgress::fullscan(tx.clone()),
+                    ShippingLabel::fullscan(tx.clone()),
                 )
                 .await
                 .unwrap();
@@ -779,7 +772,7 @@ mod tests {
                 .add_document(
                     primary.into(),
                     "content".into(),
-                    AsyncInProgress::fullscan(tx.clone()),
+                    ShippingLabel::fullscan(tx.clone()),
                 )
                 .await
                 .unwrap();

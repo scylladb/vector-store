@@ -379,13 +379,13 @@ async fn process<T, B>(
             embedding,
             // Must not be dropped before the insert is done, or a remove of the row may run first
             // and leave the vector indexed.
-            in_progress: _in_progress,
+            shipping_label: _shipping_label,
             ..
         }) => add_vector(backend.as_ref(), &partition, &size, primary_id, embedding).await,
 
         Message::Modify(VsIndexModify::RemoveVector {
             primary_id,
-            in_progress: _in_progress,
+            shipping_label: _shipping_label,
             ..
         }) => remove_vector(backend.as_ref(), &partition, &params, &size, primary_id).await,
 

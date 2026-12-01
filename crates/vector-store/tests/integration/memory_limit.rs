@@ -110,10 +110,10 @@ async fn memory_limit_during_index_build() {
                     let mut pk = 0;
                     while let Some(item) = rx_outer.recv().await {
                         pk += 1;
-                        let (tx_in_progress, mut rx_in_progress) = mpsc::channel(1);
+                        let (tx_in_progress_guard, mut rx_in_progress_guard) = mpsc::channel(1);
                         db.set_make_in_progress_guard(Some(Box::new({
-                            let tx_in_progress = tx_in_progress.clone().downgrade();
-                            move |_| tx_in_progress.upgrade()
+                            let tx_in_progress_guard = tx_in_progress_guard.clone().downgrade();
+                            move |_| tx_in_progress_guard.upgrade()
                         })));
                         tx.send(Ok(DbRow {
                             columns: vec![
@@ -125,8 +125,8 @@ async fn memory_limit_during_index_build() {
                         .await
                         .unwrap();
                         // wait until in-progress marker is dropped
-                        drop(tx_in_progress);
-                        while rx_in_progress.recv().await.is_some() {}
+                        drop(tx_in_progress_guard);
+                        while rx_in_progress_guard.recv().await.is_some() {}
                     }
                 });
                 rx

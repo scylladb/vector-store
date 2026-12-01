@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
  */
 
-use crate::AsyncInProgress;
 use crate::ColumnName;
 use crate::Config;
 use crate::DbDriver;
@@ -20,6 +19,7 @@ use crate::NonemptyBox;
 use crate::Percentage;
 use crate::PrimaryKey;
 use crate::Progress;
+use crate::ShippingLabel;
 use crate::Timestamp;
 use crate::Vector;
 use crate::db_cdc;
@@ -230,7 +230,7 @@ pub(crate) async fn new<T: DbDriver>(
     cdc_error_notify: Arc<Notify>,
 ) -> anyhow::Result<(
     mpsc::Sender<DbIndex>,
-    mpsc::Receiver<(DbIndexedRow, AsyncInProgress)>,
+    mpsc::Receiver<(DbIndexedRow, ShippingLabel)>,
 )> {
     let key = metadata.key();
 
@@ -591,7 +591,7 @@ impl<T: DbDriver> Statements<T> {
     /// to send read embeddings into the pipeline.
     async fn initial_scan(
         self: Arc<Self>,
-        tx: mpsc::Sender<(DbIndexedRow, AsyncInProgress)>,
+        tx: mpsc::Sender<(DbIndexedRow, ShippingLabel)>,
         completed_scan_length: Arc<AtomicU64>,
     ) -> anyhow::Result<()> {
         let ranges = self.fullscan_ranges().await?;
@@ -736,7 +736,7 @@ impl<T: DbDriver> Statements<T> {
 }
 
 /// Streams the rows of every range into `tx`, limiting the number of concurrently scanned ranges
-/// to `concurrency`. Each row is tagged with an `AsyncInProgress::Fullscan` guard; a range
+/// to `concurrency`. Each row is tagged with an `ShippingLabel::fullscan` guard; a range
 /// contributes its number of tokens to `completed_scan_length` once the pipeline has dropped all
 /// of its guards. The future resolves only after every range has been acknowledged this way.
 /// Dropping the returned future aborts in-flight range tasks.
@@ -744,7 +744,7 @@ async fn scan_ranges(
     ranges: impl IntoIterator<Item = (Token, Token)>,
     concurrency: NonZeroUsize,
     rows: impl AsyncFn(Token, Token) -> RangeScanResult,
-    tx: mpsc::Sender<(DbIndexedRow, AsyncInProgress)>,
+    tx: mpsc::Sender<(DbIndexedRow, ShippingLabel)>,
     completed_scan_length: Arc<AtomicU64>,
     #[cfg(feature = "in-progress")] db_driver: impl DbDriver,
 ) -> anyhow::Result<()> {
@@ -762,22 +762,22 @@ async fn scan_ranges(
         #[cfg(feature = "in-progress")]
         let db_driver = db_driver.clone();
         range_tasks.spawn(async move {
-            let (tx_in_progress, mut rx_in_progress) = mpsc::channel(1);
+            let (tx_in_progress_guard, mut rx_in_progress_guard) = mpsc::channel(1);
             range_rows
                 .for_each(move |row| {
                     let tx = tx.clone();
-                    let tx_in_progress = tx_in_progress.clone();
+                    let tx_in_progress_guard = tx_in_progress_guard.clone();
                     #[cfg(feature = "in-progress")]
                     let db_driver = db_driver.clone();
                     async move {
-                        let async_in_progress = AsyncInProgress::fullscan(tx_in_progress);
+                        let shipping_label = ShippingLabel::fullscan(tx_in_progress_guard);
 
                         #[cfg(feature = "in-progress")]
-                        let async_in_progress = async_in_progress.with_in_progress_guard(
+                        let shipping_label = shipping_label.with_in_progress_guard(
                             db_driver.make_in_progress_guard(&row.primary_key),
                         );
 
-                        _ = tx.send((row, async_in_progress)).await;
+                        _ = tx.send((row, shipping_label)).await;
                     }
                 })
                 .await;
@@ -787,8 +787,8 @@ async fn scan_ranges(
             drop(permit);
 
             // wait until all in-progress markers are dropped
-            while rx_in_progress.recv().await.is_some() {
-                rx_in_progress.len();
+            while rx_in_progress_guard.recv().await.is_some() {
+                rx_in_progress_guard.len();
             }
 
             scan_length.fetch_add(length, Ordering::Relaxed);
@@ -1456,7 +1456,7 @@ mod tests {
     }
 
     #[cfg(not(feature = "in-progress"))]
-    type Rx = mpsc::Receiver<(DbIndexedRow, AsyncInProgress)>;
+    type Rx = mpsc::Receiver<(DbIndexedRow, ShippingLabel)>;
 
     #[cfg(not(feature = "in-progress"))]
     fn row(i: i64) -> DbIndexedRow {
@@ -1519,8 +1519,8 @@ mod tests {
 
         let mut unacknowledged = Vec::new();
         for _ in 0..RANGES {
-            let (_row, in_progress) = rx.recv().await.unwrap();
-            unacknowledged.push(in_progress);
+            let (_row, shipping_label) = rx.recv().await.unwrap();
+            unacknowledged.push(shipping_label);
         }
 
         assert_eq!(unacknowledged.len(), RANGES);

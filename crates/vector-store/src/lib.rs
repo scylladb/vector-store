@@ -4,7 +4,6 @@
  */
 
 mod alternator;
-mod async_in_progress;
 mod config_manager;
 mod cql_types;
 mod db;
@@ -34,6 +33,7 @@ mod partition_key;
 mod pattern_index;
 mod perf;
 mod primary_key;
+mod shipping_label;
 mod similarity;
 mod table;
 mod tantivy;
@@ -44,7 +44,6 @@ mod vector;
 mod vs_index;
 mod worker;
 
-use crate::async_in_progress::AsyncInProgress;
 pub use crate::config_manager::ConfigManager;
 pub use crate::config_manager::ConfigReceivers;
 pub use crate::config_manager::HttpServerConfig;
@@ -67,6 +66,7 @@ use crate::nonempty::NonemptyBox;
 pub use crate::nonempty::NonemptyIteratorExt;
 pub use crate::partition_key::PartitionKey;
 pub use crate::primary_key::PrimaryKey;
+use crate::shipping_label::ShippingLabel;
 pub use crate::similarity::SimilarityScore;
 pub use crate::table::PartitionId;
 pub use crate::table::PrimaryId;

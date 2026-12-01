@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
  */
 
-use crate::AsyncInProgress;
 use crate::DbIndexedOperation;
 use crate::DbIndexedRow;
 use crate::DbIndexedValue;
@@ -11,10 +10,10 @@ use crate::IndexKey;
 use crate::Metrics;
 use crate::NonemptyBox;
 use crate::PrimaryKey;
+use crate::ShippingLabel;
 use crate::Timestamp;
 use crate::Timestamped;
 use crate::Vector;
-use crate::async_in_progress::Applied;
 use crate::fts_index::FtsIndex;
 use crate::fts_index::FtsIndexExt;
 use crate::metrics::OP_INSERT;
@@ -23,6 +22,7 @@ use crate::metrics::OP_UPDATE;
 use crate::pattern_index::PatternIndex;
 use crate::pattern_index::PatternIndexExt;
 use crate::perf;
+use crate::shipping_label::Applied;
 use crate::table::Operation;
 use crate::table::PartitionId;
 use crate::table::PrimaryId;
@@ -67,7 +67,7 @@ pub(crate) trait IndexDispatch {
         _partition_id: PartitionId,
         _primary_id: PrimaryId,
         _vector: Vector,
-        _in_progress: AsyncInProgress,
+        _shipping_label: ShippingLabel,
     ) -> impl Future<Output = IndexStatus> + Send {
         async move {
             error!("ignoring add vector for an index that does not support it");
@@ -80,7 +80,7 @@ pub(crate) trait IndexDispatch {
         _partition_id: PartitionId,
         _primary_id: PrimaryId,
         _document: String,
-        _in_progress: AsyncInProgress,
+        _shipping_label: ShippingLabel,
     ) -> impl Future<Output = IndexStatus> + Send {
         async move {
             error!("ignoring add document for an index that does not support it");
@@ -92,7 +92,7 @@ pub(crate) trait IndexDispatch {
         &self,
         partition_id: PartitionId,
         primary_id: PrimaryId,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) -> impl Future<Output = IndexStatus> + Send;
 
     fn remove_partition(
@@ -107,9 +107,9 @@ impl IndexDispatch for mpsc::Sender<VsIndexModify> {
         partition_id: PartitionId,
         primary_id: PrimaryId,
         vector: Vector,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) -> IndexStatus {
-        VsIndexModifyExt::add_vector(self, partition_id, primary_id, vector, in_progress)
+        VsIndexModifyExt::add_vector(self, partition_id, primary_id, vector, shipping_label)
             .await
             .into()
     }
@@ -118,9 +118,9 @@ impl IndexDispatch for mpsc::Sender<VsIndexModify> {
         &self,
         partition_id: PartitionId,
         primary_id: PrimaryId,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) -> IndexStatus {
-        self.remove_vector(partition_id, primary_id, in_progress)
+        self.remove_vector(partition_id, primary_id, shipping_label)
             .await
             .into()
     }
@@ -138,9 +138,9 @@ impl IndexDispatch for mpsc::Sender<FtsIndex> {
         _partition_id: PartitionId,
         primary_id: PrimaryId,
         document: String,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) -> IndexStatus {
-        FtsIndexExt::add_document(self, primary_id, document, in_progress)
+        FtsIndexExt::add_document(self, primary_id, document, shipping_label)
             .await
             .into()
     }
@@ -149,9 +149,11 @@ impl IndexDispatch for mpsc::Sender<FtsIndex> {
         &self,
         _partition_id: PartitionId,
         primary_id: PrimaryId,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) -> IndexStatus {
-        self.remove_document(primary_id, in_progress).await.into()
+        self.remove_document(primary_id, shipping_label)
+            .await
+            .into()
     }
 
     async fn remove_partition(&self, _partition_id: PartitionId) -> IndexStatus {
@@ -165,9 +167,9 @@ impl IndexDispatch for mpsc::Sender<PatternIndex> {
         _partition_id: PartitionId,
         primary_id: PrimaryId,
         document: String,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) -> IndexStatus {
-        PatternIndexExt::add_document(self, primary_id, document, in_progress)
+        PatternIndexExt::add_document(self, primary_id, document, shipping_label)
             .await
             .into()
     }
@@ -176,9 +178,11 @@ impl IndexDispatch for mpsc::Sender<PatternIndex> {
         &self,
         _partition_id: PartitionId,
         primary_id: PrimaryId,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) -> IndexStatus {
-        self.remove_document(primary_id, in_progress).await.into()
+        self.remove_document(primary_id, shipping_label)
+            .await
+            .into()
     }
 
     async fn remove_partition(&self, _partition_id: PartitionId) -> IndexStatus {
@@ -231,7 +235,7 @@ impl InFlight {
 pub(crate) async fn new<T>(
     key: IndexKey,
     table: Arc<RwLock<impl TableModify + Send + Sync + 'static>>,
-    mut db_rows: Receiver<(DbIndexedRow, AsyncInProgress)>,
+    mut db_rows: Receiver<(DbIndexedRow, ShippingLabel)>,
     index: mpsc::Sender<T>,
     metrics: Arc<Metrics>,
 ) -> anyhow::Result<Sender<MonitorItems>>
@@ -254,18 +258,18 @@ where
             while !rx.is_closed() {
                 tokio::select! {
                     db_row = db_rows.recv() => {
-                        let Some((db_row, in_progress)) = db_row else {
+                        let Some((db_row, shipping_label)) = db_row else {
                             break;
                         };
                         // The index drops the guard once it has applied the change: only then may a
                         // refresh of the gauges count it.
-                        let in_progress = in_progress.marking(dirty.clone());
+                        let shipping_label = shipping_label.marking(dirty.clone());
                         let primary_key = db_row.primary_key;
                         let operations = match db_row.operation {
                             DbIndexedOperation::Upsert(values) => upsert(&table, primary_key, values, &key),
                             DbIndexedOperation::Delete(timestamp) => delete(&table, primary_key, timestamp, &key),
                         };
-                        if process_operations(operations, &index, &mut in_flight, in_progress, &metrics, &key).await.is_dead() {
+                        if process_operations(operations, &index, &mut in_flight, shipping_label, &metrics, &key).await.is_dead() {
                             error!("Index for {key:?} disappeared while processing a row");
                             break;
                         }
@@ -317,11 +321,11 @@ async fn process_operations<I: IndexDispatch>(
     operations: Vec<Operation>,
     index: &I,
     in_flight: &mut InFlight,
-    mut in_progress: AsyncInProgress,
+    mut shipping_label: ShippingLabel,
     metrics: &Metrics,
     index_key: &IndexKey,
 ) -> IndexStatus {
-    let in_progress = &mut in_progress;
+    let shipping_label = &mut shipping_label;
     for operation in operations.into_iter() {
         match operation {
             Operation::AddVector {
@@ -336,7 +340,7 @@ async fn process_operations<I: IndexDispatch>(
                         partition_id,
                         primary_id,
                         vector,
-                        in_progress.take().applying(in_flight.add(primary_id)),
+                        shipping_label.take().applying(in_flight.add(primary_id)),
                     )
                     .await
                     .is_dead()
@@ -364,7 +368,7 @@ async fn process_operations<I: IndexDispatch>(
                         partition_id,
                         primary_id,
                         document,
-                        in_progress.take().applying(in_flight.add(primary_id)),
+                        shipping_label.take().applying(in_flight.add(primary_id)),
                     )
                     .await
                     .is_dead()
@@ -389,7 +393,7 @@ async fn process_operations<I: IndexDispatch>(
                 // The index applies the removal apart from the add, which may go to another
                 // partition, so the removal marks the index too.
                 if index
-                    .remove_value(partition_id, primary_id, in_progress.marker())
+                    .remove_value(partition_id, primary_id, shipping_label.marker())
                     .await
                     .is_dead()
                 {
@@ -403,7 +407,7 @@ async fn process_operations<I: IndexDispatch>(
                 in_flight.wait(primary_id).await;
 
                 if index
-                    .remove_value(partition_id, primary_id, in_progress.take())
+                    .remove_value(partition_id, primary_id, shipping_label.take())
                     .await
                     .is_dead()
                 {
@@ -477,15 +481,15 @@ mod tests {
             .get_sample_count()
     }
 
-    /// Checks that dropping `in_progress`, the guard of a change the index got, marks `index_key`
+    /// Checks that dropping `shipping_label`, the guard of a change the index got, marks `index_key`
     /// dirty. Called once the monitor has ended, so that no other guard marks the index meanwhile.
     fn assert_marks_when_dropped(
         metrics: &Metrics,
         index_key: &IndexKey,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) {
         metrics.take_dirty_indexes();
-        drop(in_progress);
+        drop(shipping_label);
         let dirty: Vec<_> = metrics
             .take_dirty_indexes()
             .into_iter()
@@ -530,7 +534,7 @@ mod tests {
                     primary_key,
                     operation: DbIndexedOperation::Upsert(values),
                 },
-                AsyncInProgress::none(),
+                ShippingLabel::none(),
             ))
             .await
             .unwrap();
@@ -587,7 +591,7 @@ mod tests {
                     primary_key,
                     operation: DbIndexedOperation::Upsert(values),
                 },
-                AsyncInProgress::fullscan(tx_progress),
+                ShippingLabel::fullscan(tx_progress),
             ))
             .await
             .unwrap();
@@ -595,7 +599,7 @@ mod tests {
             primary_id,
             partition_id,
             embedding,
-            in_progress,
+            shipping_label,
         } = rx_index.recv().await.unwrap()
         else {
             unreachable!();
@@ -603,11 +607,11 @@ mod tests {
         assert_eq!(primary_id, 2.into());
         assert_eq!(partition_id, 3.into());
         assert_eq!(embedding, vec![4.].into());
-        assert!(in_progress.is_fullscan());
+        assert!(shipping_label.is_fullscan());
 
         drop(tx_db_rows);
         assert!(rx_index.recv().await.is_none());
-        assert_marks_when_dropped(&metrics, &index_key, in_progress);
+        assert_marks_when_dropped(&metrics, &index_key, shipping_label);
         assert_modified_metric_counts(&metrics, 1., 0., 0.);
         assert_eq!(
             indexing_lag_sample_count(&metrics),
@@ -659,7 +663,7 @@ mod tests {
                     primary_key,
                     operation: DbIndexedOperation::Upsert(values),
                 },
-                AsyncInProgress::cdc(
+                ShippingLabel::cdc(
                     metrics.indexing_lag.with_label_values(&["vector", "store"]),
                     Timestamp::now(),
                 ),
@@ -670,7 +674,7 @@ mod tests {
             partition_id,
             primary_id,
             embedding,
-            in_progress,
+            shipping_label,
         }) = rx_index.recv().await
         else {
             unreachable!();
@@ -678,7 +682,7 @@ mod tests {
         assert_eq!(primary_id, 2.into());
         assert_eq!(partition_id, 3.into());
         assert_eq!(embedding, vec![4.].into());
-        drop(in_progress);
+        drop(shipping_label);
 
         drop(tx_db_rows);
         assert!(rx_index.recv().await.is_none());
@@ -743,7 +747,7 @@ mod tests {
                     primary_key,
                     operation: DbIndexedOperation::Upsert(values),
                 },
-                AsyncInProgress::none(),
+                ShippingLabel::none(),
             ))
             .await
             .unwrap();
@@ -751,21 +755,21 @@ mod tests {
         let Some(VsIndexModify::RemoveVector {
             partition_id,
             primary_id,
-            in_progress,
+            shipping_label,
         }) = rx_index.recv().await
         else {
             unreachable!();
         };
-        assert!(in_progress.is_none());
+        assert!(shipping_label.is_none());
         assert_eq!(primary_id, 2.into());
         assert_eq!(partition_id, 3.into());
-        let removal = in_progress;
+        let removal = shipping_label;
 
         let Some(VsIndexModify::AddVector {
             partition_id,
             primary_id,
             embedding,
-            in_progress,
+            shipping_label,
         }) = rx_index.recv().await
         else {
             unreachable!();
@@ -778,7 +782,7 @@ mod tests {
         assert!(rx_index.recv().await.is_none());
         // The index applies the removal apart from the add, so both mark it.
         assert_marks_when_dropped(&metrics, &index_key, removal);
-        assert_marks_when_dropped(&metrics, &index_key, in_progress);
+        assert_marks_when_dropped(&metrics, &index_key, shipping_label);
         assert_modified_metric_counts(&metrics, 0., 1., 0.);
     }
 
@@ -832,14 +836,11 @@ mod tests {
                 primary_key: [CqlValue::Int(1)].into(),
                 operation,
             };
-            tx_db_rows
-                .send((row, AsyncInProgress::none()))
-                .await
-                .unwrap();
+            tx_db_rows.send((row, ShippingLabel::none())).await.unwrap();
         }
 
         let Some(VsIndexModify::AddVector {
-            mut in_progress, ..
+            mut shipping_label, ..
         }) = rx_index.recv().await
         else {
             unreachable!();
@@ -851,7 +852,7 @@ mod tests {
             "the remove must wait until its add is applied"
         );
 
-        in_progress.applied();
+        shipping_label.applied();
         let Some(VsIndexModify::RemoveVector { primary_id, .. }) = rx_index.recv().await else {
             unreachable!();
         };
@@ -919,7 +920,7 @@ mod tests {
                     primary_key,
                     operation: DbIndexedOperation::Upsert(values),
                 },
-                AsyncInProgress::none(),
+                ShippingLabel::none(),
             ))
             .await
             .unwrap();
@@ -929,7 +930,7 @@ mod tests {
             partition_id,
             primary_id,
             embedding,
-            in_progress,
+            shipping_label,
         }) = rx_index.recv().await
         else {
             unreachable!();
@@ -937,33 +938,33 @@ mod tests {
         assert_eq!(primary_id, 1.into());
         assert_eq!(partition_id, 2.into());
         assert_eq!(embedding, vec![10.].into());
-        let insert = in_progress;
+        let insert = shipping_label;
 
         // Second: remove half of the update
         let Some(VsIndexModify::RemoveVector {
             partition_id,
             primary_id,
-            in_progress,
+            shipping_label,
         }) = rx_index.recv().await
         else {
             unreachable!();
         };
-        assert!(in_progress.is_none());
+        assert!(shipping_label.is_none());
         assert_eq!(primary_id, 3.into());
         assert_eq!(partition_id, 4.into());
-        let removal = in_progress;
+        let removal = shipping_label;
 
         // Third: add half of the update
         let Some(VsIndexModify::AddVector {
             partition_id,
             primary_id,
             embedding,
-            in_progress,
+            shipping_label,
         }) = rx_index.recv().await
         else {
             unreachable!();
         };
-        assert!(in_progress.is_none());
+        assert!(shipping_label.is_none());
         assert_eq!(primary_id, 5.into());
         assert_eq!(partition_id, 4.into());
         assert_eq!(embedding, vec![20.].into());
@@ -971,7 +972,7 @@ mod tests {
         drop(tx_db_rows);
         assert!(rx_index.recv().await.is_none());
         // Each change of the row marks the index once applied, not only the first one.
-        for applied in [insert, removal, in_progress] {
+        for applied in [insert, removal, shipping_label] {
             assert_marks_when_dropped(&metrics, &index_key, applied);
         }
         assert_modified_metric_counts(&metrics, 1., 1., 0.);
@@ -1015,7 +1016,7 @@ mod tests {
                     primary_key,
                     operation: DbIndexedOperation::Upsert(values),
                 },
-                AsyncInProgress::none(),
+                ShippingLabel::none(),
             ))
             .await
             .unwrap();
@@ -1076,7 +1077,7 @@ mod tests {
                     primary_key,
                     operation: DbIndexedOperation::Delete(Timestamp::from_millis(10)),
                 },
-                AsyncInProgress::none(),
+                ShippingLabel::none(),
             ))
             .await
             .unwrap();
@@ -1137,7 +1138,7 @@ mod tests {
                     primary_key,
                     operation: DbIndexedOperation::Upsert(values),
                 },
-                AsyncInProgress::none(),
+                ShippingLabel::none(),
             ))
             .await
             .unwrap();

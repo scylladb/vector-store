@@ -174,17 +174,17 @@ pub(crate) fn new(
                         PatternIndex::AddDocument {
                             primary_id,
                             document,
-                            in_progress,
+                            shipping_label,
                         } => {
                             let document =
                                 gram::framed(&config.case_sensitive.fold(document));
-                            indexes.add_document(primary_id, document, in_progress).await;
+                            indexes.add_document(primary_id, document, shipping_label).await;
                         }
                         PatternIndex::RemoveDocument {
                             primary_id,
-                            in_progress,
+                            shipping_label,
                         } => {
-                            indexes.remove_document(primary_id, in_progress).await;
+                            indexes.remove_document(primary_id, shipping_label).await;
                         }
                         PatternIndex::Count { tx, index_key, .. } => {
                             _ = tx.send(Ok(indexes.count(&index_key)));
@@ -227,8 +227,8 @@ pub(crate) fn new(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::AsyncInProgress;
     use crate::CaseSensitive;
+    use crate::ShippingLabel;
     use crate::memory::Allocate;
     use crate::pattern_index::PatternIndexExt;
     use crate::table::MockTableSearch;
@@ -285,7 +285,7 @@ mod tests {
     async fn rm_doc(sender: &mpsc::Sender<PatternIndex>, primary: u64) {
         let (tx, mut rx) = mpsc::channel(1);
         sender
-            .remove_document(primary.into(), AsyncInProgress::fullscan(tx))
+            .remove_document(primary.into(), ShippingLabel::fullscan(tx))
             .await
             .unwrap();
         rx.recv().await;
@@ -301,11 +301,7 @@ mod tests {
         for &(primary, content) in docs {
             let (tx, rx) = mpsc::channel(1);
             sender
-                .add_document(
-                    primary.into(),
-                    content.into(),
-                    AsyncInProgress::fullscan(tx),
-                )
+                .add_document(primary.into(), content.into(), ShippingLabel::fullscan(tx))
                 .await
                 .unwrap();
             receivers.push(rx);

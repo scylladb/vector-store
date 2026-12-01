@@ -52,7 +52,7 @@ impl Drop for Applied {
 
 /// The guard of a change sent to an index, which the index drops once it has applied the change.
 #[derive(Debug)]
-pub(crate) struct AsyncInProgress {
+pub(crate) struct ShippingLabel {
     // Dropped first: the index is marked dirty before a full scan sees the change applied.
     _dirty: Option<DirtyFlag>,
     _state: State,
@@ -61,7 +61,7 @@ pub(crate) struct AsyncInProgress {
     in_progress_guard: Option<mpsc::Sender<()>>,
 }
 
-impl AsyncInProgress {
+impl ShippingLabel {
     #[cfg(test)]
     pub(crate) fn none() -> Self {
         Self {

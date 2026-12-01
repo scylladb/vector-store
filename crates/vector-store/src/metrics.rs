@@ -630,14 +630,14 @@ mod tests {
 
     #[test]
     fn indexing_lag_is_observed_and_exported() {
-        use crate::AsyncInProgress;
+        use crate::ShippingLabel;
         use crate::Timestamp;
 
         let metrics = Metrics::new();
 
         // Create and immediately drop a Cdc marker to trigger observation.
         let histogram = metrics.indexing_lag.with_label_values(&["ks", "idx"]);
-        drop(AsyncInProgress::cdc(histogram.clone(), Timestamp::MIN));
+        drop(ShippingLabel::cdc(histogram.clone(), Timestamp::MIN));
 
         assert_eq!(histogram.get_sample_count(), 1);
         assert!(histogram.get_sample_sum() > 0.0);
