@@ -5,6 +5,7 @@
 
 mod actor;
 mod factory;
+mod regex;
 mod tantivy;
 
 use crate::memory::Memory;
