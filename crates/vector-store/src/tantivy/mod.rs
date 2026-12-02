@@ -11,8 +11,6 @@ use std::mem;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::RwLock;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -73,10 +71,9 @@ impl Writer {
     fn add_document(
         &mut self,
         doc: TantivyDocument,
-        mut in_progress: AsyncInProgress,
+        in_progress: AsyncInProgress,
     ) -> tantivy::Result<()> {
         self.writer.add_document(doc)?;
-        in_progress.applied();
         self.uncommitted_docs_in_progress_guards.push(in_progress);
         Ok(())
     }
@@ -237,10 +234,28 @@ impl Reader {
     }
 }
 
+#[derive(Default, PartialEq)]
+enum WriteSessionState {
+    // No session is running.
+    #[default]
+    Idle,
+    // A session is running.
+    Running,
+    // A session is running and is asked to flush whatever is pending.
+    Requested,
+}
+
+#[derive(Default)]
+struct WriteSession {
+    // Changes waiting for the next flush.
+    mutations: Vec<Mutation>,
+    state: WriteSessionState,
+}
+
 pub(crate) struct Index {
     pub(crate) index: tantivy::Index,
     writer: RwLock<Writer>,
-    needs_commit: AtomicBool,
+    session: Mutex<WriteSession>,
     pub(crate) reader: Reader,
     pub(crate) schema: Schema,
 }
@@ -280,10 +295,37 @@ impl Index {
         Ok(Self {
             index,
             writer,
-            needs_commit: AtomicBool::new(false),
+            session: Mutex::new(WriteSession::default()),
             reader,
             schema,
         })
+    }
+
+    fn flush(
+        self: &Arc<Self>,
+        key: &IndexKey,
+        worker: &async_channel::Sender<Worker>,
+        commit_threshold: usize,
+    ) -> bool {
+        let mut session = self.session.lock().unwrap();
+        let buffered = !session.mutations.is_empty();
+
+        if !buffered {
+            return false;
+        }
+
+        // A new write session starts when none is running, otherwise the running one
+        // is asked to flush.
+        if session.state == WriteSessionState::Idle {
+            tokio::spawn(write_session(
+                Arc::clone(self),
+                key.clone(),
+                worker.clone(),
+                commit_threshold,
+            ));
+        }
+        session.state = WriteSessionState::Requested;
+        true
     }
 }
 
@@ -304,16 +346,12 @@ fn create_doc(schema: &Schema, primary_id: PrimaryId, document: &str) -> Tantivy
     doc
 }
 
-fn commit(index: &Index, key: &IndexKey) {
-    let result = index.writer.write().unwrap().commit();
-    match result {
+fn commit(index: &Index, key: &IndexKey, writer: &mut Writer) {
+    match writer.commit() {
         Ok((commit_opstamp, guards)) => index
             .reader
             .drop_guards_when_searchable(commit_opstamp, guards),
-        Err(err) => {
-            error!("tantivy: failed to commit for {key}: {err}");
-            index.needs_commit.store(true, Ordering::Relaxed);
-        }
+        Err(err) => error!("tantivy: failed to commit for {key}: {err}"),
     }
 }
 
@@ -357,41 +395,66 @@ enum Mutation {
     },
 }
 
-fn apply(index: &Index, key: &IndexKey, mutations: Vec<Mutation>, commit_threshold: usize) {
-    let pending = {
-        let mut writer = index.writer.write().unwrap();
-        for mutation in mutations {
-            match mutation {
-                Mutation::Add {
-                    primary_id,
-                    document,
-                    in_progress,
-                } => add_document(
-                    &mut writer,
-                    &index.schema,
-                    primary_id,
-                    document,
-                    in_progress,
-                ),
-                Mutation::Remove {
-                    primary_id,
-                    in_progress,
-                } => remove_document(&mut writer, &index.schema, primary_id, in_progress),
-            }
+fn apply(index: &Index, key: &IndexKey, writer: &mut Writer, mutations: Vec<Mutation>) {
+    for mutation in mutations {
+        match mutation {
+            Mutation::Add {
+                primary_id,
+                document,
+                in_progress,
+            } => add_document(writer, &index.schema, primary_id, document, in_progress),
+            Mutation::Remove {
+                primary_id,
+                in_progress,
+            } => remove_document(writer, &index.schema, primary_id, in_progress),
         }
-        writer.uncommitted_docs()
-    };
-    if pending >= commit_threshold {
-        index.needs_commit.store(false, Ordering::Relaxed);
-        commit(index, key);
-    } else {
-        index.needs_commit.store(true, Ordering::Relaxed);
+    }
+    commit(index, key, writer);
+}
+
+/// Flushes the buffered changes of the index on the worker until no flush is requested.
+async fn write_session(
+    index: Arc<Index>,
+    key: IndexKey,
+    worker: async_channel::Sender<Worker>,
+    commit_threshold: usize,
+) {
+    loop {
+        let mutations = {
+            let mut session = index.session.lock().unwrap();
+            session.state = WriteSessionState::Running;
+            mem::take(&mut session.mutations)
+        };
+        let (done_tx, done_rx) = oneshot::channel();
+        worker
+            .spawn_blocking({
+                let index = Arc::clone(&index);
+                let key = key.clone();
+                move || {
+                    let mut writer = index.writer.write().unwrap();
+                    if !mutations.is_empty() || writer.uncommitted_docs() > 0 {
+                        apply(&index, &key, &mut writer, mutations);
+                    }
+                    _ = done_tx.send(());
+                }
+            })
+            .await;
+        if done_rx.await.is_err() {
+            index.session.lock().unwrap().state = WriteSessionState::Idle;
+            return;
+        }
+        let mut session = index.session.lock().unwrap();
+        if session.state == WriteSessionState::Running && session.mutations.len() < commit_threshold
+        {
+            session.state = WriteSessionState::Idle;
+            return;
+        }
     }
 }
 
-/// Spawns the task that applies the changes of the index. The changes waiting in the queue
-/// are taken together and applied in order as one job on the worker, under one write lock,
-/// so the handoff to the worker is paid once per batch instead of once per change.
+/// Spawns the task that takes the changes of the index. The changes waiting in the queue
+/// are buffered together; once the buffer reaches the threshold, the write session of the index
+/// is asked to flush it.
 fn spawn_mutations(
     index: Arc<Index>,
     key: IndexKey,
@@ -403,17 +466,14 @@ fn spawn_mutations(
     tokio::spawn(async move {
         let mut mutations = Vec::with_capacity(capacity);
         while rx.recv_many(&mut mutations, capacity).await > 0 {
-            let batch = std::mem::replace(&mut mutations, Vec::with_capacity(capacity));
-            let (done_tx, done_rx) = oneshot::channel();
-            let index = Arc::clone(&index);
-            let key = key.clone();
-            worker
-                .spawn_blocking(move || {
-                    apply(&index, &key, batch, commit_threshold);
-                    _ = done_tx.send(());
-                })
-                .await;
-            _ = done_rx.await;
+            let pending = {
+                let mut session = index.session.lock().unwrap();
+                session.mutations.append(&mut mutations);
+                session.mutations.len()
+            };
+            if pending >= commit_threshold {
+                index.flush(&key, &worker, commit_threshold);
+            }
         }
     });
     tx
@@ -471,7 +531,7 @@ where
         &mut self,
         primary_id: PrimaryId,
         document: String,
-        in_progress: AsyncInProgress,
+        mut in_progress: AsyncInProgress,
     ) {
         if !self.can_allocate_memory() {
             return;
@@ -479,6 +539,7 @@ where
         let Some(mutations) = self.get_or_create_queue() else {
             return;
         };
+        in_progress.applied();
         _ = mutations
             .send(Mutation::Add {
                 primary_id,
@@ -525,13 +586,9 @@ where
     /// whose committed documents are not searchable yet.
     pub(crate) async fn commit_or_reload(&self) {
         for IndexHandle { index, .. } in self.indexes.values() {
-            if index.needs_commit.swap(false, Ordering::Relaxed) {
-                let index = Arc::clone(index);
-                let key = self.key.clone();
-                self.worker
-                    .spawn_blocking(move || commit(&index, &key))
-                    .await;
-            } else if index.reader.needs_reload() {
+            if !index.flush(&self.key, &self.worker, self.commit_threshold)
+                && index.reader.needs_reload()
+            {
                 index.reader.request_reload();
             }
         }
