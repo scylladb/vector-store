@@ -1237,6 +1237,12 @@ If TLS is enabled on the server, clients must connect using a HTTPS protocol.",
             body = ErrorMessage
         ),
         (
+            status = 408,
+            description = "Request timeout. No part of the body arrived for 30 s.",
+            content_type = "application/json",
+            body = ErrorMessage
+        ),
+        (
             status = 413,
             description = "Payload too large. The query is over 2 MiB or a document is over 100 MiB, the request carries more than 1000 documents, a field name is over 4 KiB, or the body is over 640 MiB.",
             content_type = "application/json",

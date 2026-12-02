@@ -40,6 +40,8 @@ pub(crate) struct HighlightLimits {
     pub(crate) max_documents: usize,
     pub(crate) max_name_bytes: usize,
     pub(crate) drain_timeout: Duration,
+    /// A body that stops arriving for this long gets 408.
+    pub(crate) receive_idle_timeout: Duration,
 }
 
 impl Default for HighlightLimits {
@@ -57,6 +59,7 @@ impl Default for HighlightLimits {
             max_name_bytes: 4096,
             // As long as a whole body may take to arrive.
             drain_timeout: Duration::from_secs(120),
+            receive_idle_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -77,6 +80,8 @@ pub(crate) enum BodyError {
     BodyTooLarge,
     #[error("failed to receive the request body")]
     Receive,
+    #[error("the request body stopped arriving")]
+    Timeout,
     #[error("the request was answered before its body was read")]
     Cancelled,
     #[error("index.highlight request error: the index stopped after {highlighted} documents")]
@@ -95,6 +100,7 @@ impl IntoResponse for BodyError {
         debug!("post_index_highlight: {self}");
         let status = match self {
             BodyError::Syntax(_) | BodyError::Receive => StatusCode::BAD_REQUEST,
+            BodyError::Timeout => StatusCode::REQUEST_TIMEOUT,
             BodyError::Data(_) => StatusCode::UNPROCESSABLE_ENTITY,
             BodyError::TextTooLong { .. }
             | BodyError::TooManyDocuments { .. }
@@ -114,20 +120,20 @@ impl IntoResponse for BodyError {
 /// Discards the rest of a body after an early answer, so that a client sending the whole
 /// body before reading the answer gets it instead of a reset (RFC 9112 section 9.6).
 /// Whatever limit stopped the read, the client may still be sending, and discarding holds no
-/// memory, so only time ends it.
+/// memory, so only time, and a pause as long as the idle timeout, end it.
 async fn drain<S, E>(mut body: S, limits: HighlightLimits)
 where
     S: Stream<Item = Result<Bytes, E>> + Unpin,
 {
     let mut discarded: u64 = 0;
     let drained = tokio::time::timeout(limits.drain_timeout, async {
-        while let Some(chunk) = body.next().await {
-            let Ok(chunk) = chunk else {
-                return false;
-            };
-            discarded += chunk.len() as u64;
+        loop {
+            match tokio::time::timeout(limits.receive_idle_timeout, body.next()).await {
+                Ok(Some(Ok(chunk))) => discarded += chunk.len() as u64,
+                Ok(None) => return true,
+                Ok(Some(Err(_))) | Err(_) => return false,
+            }
         }
-        true
     })
     .await;
     if drained != Ok(true) {
@@ -499,6 +505,8 @@ where
     /// takes the documents.
     async fn feed(&mut self) -> Result<(), BodyError> {
         if self.chunk.is_empty() {
+            // Only time waiting for the client counts as idle, not pauses of the server.
+            let next = tokio::time::timeout(self.limits.receive_idle_timeout, self.body.next());
             // Whoever waits: for the query, or for the documents once it is sent.
             let abandoned = async {
                 match &mut self.state {
@@ -509,7 +517,7 @@ where
             let chunk = tokio::select! {
                 biased;
                 () = abandoned => return Err(BodyError::Cancelled),
-                chunk = self.body.next() => chunk,
+                chunk = next => chunk.map_err(|_| BodyError::Timeout)?,
             };
             match chunk {
                 Some(Ok(chunk)) => {
@@ -645,6 +653,69 @@ mod tests {
         drain(rest, limits).await;
 
         assert_eq!(sent.load(Ordering::Relaxed), 4);
+    }
+
+    #[tokio::test]
+    async fn discarding_stops_once_the_body_pauses_too_long() {
+        let body = futures::stream::iter([Ok::<_, axum::Error>(Bytes::from_static(b" "))])
+            .chain(futures::stream::pending());
+        let limits = HighlightLimits {
+            receive_idle_timeout: Duration::from_millis(50),
+            ..limits()
+        };
+
+        let discarding = tokio::time::timeout(Duration::from_secs(5), drain(body, limits)).await;
+
+        assert!(discarding.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_body_that_stops_arriving_fails_the_read() {
+        let body: Chunks = Box::pin(
+            futures::stream::iter([Ok(Bytes::from_static(b"{"))]).chain(futures::stream::pending()),
+        );
+        let limits = HighlightLimits {
+            receive_idle_timeout: Duration::from_millis(100),
+            ..limits()
+        };
+
+        let (_, result) = read_chunks(body, &limits).await;
+
+        assert!(matches!(result, Err(BodyError::Timeout)), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn pauses_of_the_server_do_not_count_as_idle() {
+        let (chunks_tx, mut chunks_rx) = mpsc::channel::<Result<Bytes, axum::Error>>(2);
+        let chunks: Chunks = Box::pin(futures::stream::poll_fn(move |cx| chunks_rx.poll_recv(cx)));
+        let limits = HighlightLimits {
+            receive_idle_timeout: Duration::from_millis(500),
+            ..limits()
+        };
+        let (query_tx, query) = oneshot::channel();
+        let reading = tokio::spawn(read_body(chunks, limits, query_tx));
+        chunks_tx
+            .send(Ok(Bytes::from_static(
+                br#"{"query":"q","documents":["a","b","#,
+            )))
+            .await
+            .unwrap();
+        let (_, mut documents) = query.await.unwrap();
+
+        // The reader waits for a document to be taken, not for the client.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(documents.recv().await.unwrap(), "a");
+        assert_eq!(documents.recv().await.unwrap(), "b");
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            chunks_tx
+                .send(Ok(Bytes::from_static(br#""c"]}"#)))
+                .await
+                .unwrap();
+        });
+
+        assert_eq!(documents.recv().await.unwrap(), "c");
+        assert_eq!(reading.await.unwrap().0.unwrap(), 3);
     }
 
     #[tokio::test]

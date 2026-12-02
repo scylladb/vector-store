@@ -436,6 +436,16 @@
               }
             }
           },
+          "408": {
+            "description": "Request timeout. No part of the body arrived for 30 s.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
           "413": {
             "description": "Payload too large. The query is over 2 MiB or a document is over 100 MiB, the request carries more than 1000 documents, a field name is over 4 KiB, or the body is over 640 MiB.",
             "content": {
