@@ -60,6 +60,7 @@ opensearch.workspace = true
 prometheus.workspace = true
 rand.workspace = true
 regex.workspace = true
+regex-syntax.workspace = true
 scylla.workspace = true
 scylla-cdc.workspace = true
 secrecy.workspace = true

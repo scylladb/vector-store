@@ -11,6 +11,8 @@ use std::time::Duration;
 use anyhow::anyhow;
 use tantivy::collector::TopDocs;
 use tantivy::query::QueryParser;
+use tantivy::query::QueryParserError;
+use tantivy::query_grammar;
 use tantivy::schema::IndexRecordOption;
 use tantivy::schema::TextFieldIndexing;
 use tantivy::schema::TextOptions;
@@ -50,6 +52,8 @@ use super::actor::FtsIndex;
 use super::actor::FtsSearchR;
 use super::actor::FtsStats;
 use super::actor::FtsStatsR;
+use super::regex::check_regexes;
+use super::regex::set_regex_field;
 
 pub(crate) struct TantivyIndexFactory {
     worker: async_channel::Sender<Worker>,
@@ -158,9 +162,15 @@ fn make_query(
     text_field: tantivy::schema::Field,
     query_str: &str,
 ) -> anyhow::Result<Box<dyn tantivy::query::Query>> {
-    let query_parser = QueryParser::for_index(index, vec![text_field]);
-    query_parser
-        .parse_query(query_str)
+    let mut query_parser = QueryParser::for_index(index, vec![text_field]);
+    query_parser.allow_regexes();
+    query_grammar::parse_query(query_str)
+        .map_err(|_| QueryParserError::SyntaxError(query_str.to_string()))
+        .and_then(|mut ast| {
+            check_regexes(&ast)?;
+            set_regex_field(&mut ast, index.schema().get_field_name(text_field));
+            query_parser.build_query_from_user_input_ast(ast)
+        })
         .map_err(|e| QueryError(format!("fts: failed to parse query: {e}")).into())
 }
 
@@ -375,6 +385,7 @@ pub(crate) fn new(
 mod tests {
     use super::*;
     use crate::AsyncInProgress;
+    use crate::PrimaryKey;
     use crate::memory::Allocate;
     use crate::table::MockTableSearch;
     use crate::tantivy::test_support::make_index_key;
@@ -382,6 +393,7 @@ mod tests {
     use crate::tantivy::test_support::make_table_with_keys;
     use crate::worker;
     use rstest::rstest;
+    use scylla::value::CqlValue;
     use std::time::Duration;
 
     use super::super::actor::FtsIndexExt;
@@ -1213,5 +1225,145 @@ mod tests {
         while segment_count(&sender).await >= MERGE_POLICY_MIN_NUM_SEGMENTS as usize {
             tokio::time::sleep(TEST_COMMIT_INTERVAL).await;
         }
+    }
+
+    #[rstest]
+    #[timeout(Duration::from_secs(10))]
+    #[tokio::test]
+    async fn regex_query_matches_analyzed_terms() {
+        let table = make_table_with_keys();
+        let sender = make_sender(table);
+
+        add_doc(&sender, 1, "quick Fox jumps").await;
+        add_doc(&sender, 2, "the info desk").await;
+
+        let (keys, _) = sender
+            .search(
+                make_index_key(),
+                "/fo.*/".into(),
+                Limit::from(std::num::NonZeroUsize::new(10).unwrap()),
+            )
+            .await
+            .unwrap();
+
+        // The regex matches whole analyzed terms: `fox` from `Fox`, but not `info`.
+        assert_eq!(keys, vec![PrimaryKey::from(vec![CqlValue::BigInt(1)])]);
+    }
+
+    #[rstest]
+    #[timeout(Duration::from_secs(10))]
+    #[tokio::test]
+    async fn regex_query_is_not_analyzed() {
+        let table = make_table_with_keys();
+        let sender = make_sender(table);
+
+        add_doc(&sender, 1, "quick Fox jumps").await;
+
+        let (keys, _) = sender
+            .search(
+                make_index_key(),
+                "/Fo.*/".into(),
+                Limit::from(std::num::NonZeroUsize::new(10).unwrap()),
+            )
+            .await
+            .unwrap();
+
+        // `Fox` is indexed as `fox`, but the regex is not lowercased.
+        assert!(keys.is_empty());
+    }
+
+    #[rstest]
+    #[timeout(Duration::from_secs(10))]
+    #[tokio::test]
+    async fn boosted_regex_query_matches_inside_a_conjunction() {
+        let table = make_table_with_keys();
+        let sender = make_sender(table);
+
+        add_doc(&sender, 1, "quick Fox jumps").await;
+        add_doc(&sender, 2, "quick dog runs").await;
+        add_doc(&sender, 3, "lazy Fox sleeps").await;
+
+        let (keys, _) = sender
+            .search(
+                make_index_key(),
+                "quick AND /fo.*/^2".into(),
+                Limit::from(std::num::NonZeroUsize::new(10).unwrap()),
+            )
+            .await
+            .unwrap();
+
+        // Only the first document has both `quick` and a term the regex matches.
+        assert_eq!(keys, vec![PrimaryKey::from(vec![CqlValue::BigInt(1)])]);
+    }
+
+    #[rstest]
+    #[timeout(Duration::from_secs(10))]
+    #[tokio::test]
+    async fn word_class_regex_query_matches() {
+        let table = make_table_with_keys();
+        let sender = make_sender(table);
+
+        add_doc(&sender, 1, "quick Fox jumps").await;
+
+        let (keys, _) = sender
+            .search(
+                make_index_key(),
+                r"/\w+/".into(),
+                Limit::from(std::num::NonZeroUsize::new(10).unwrap()),
+            )
+            .await
+            .unwrap();
+
+        // `\w+` stays under the automaton size limit and matches the terms of the document.
+        assert_eq!(keys, vec![PrimaryKey::from(vec![CqlValue::BigInt(1)])]);
+    }
+
+    #[rstest]
+    #[timeout(Duration::from_secs(10))]
+    #[tokio::test]
+    async fn regex_query_with_two_word_classes_matches() {
+        let table = make_table_with_keys();
+        let sender = make_sender(table);
+
+        add_doc(&sender, 2, "firefoxes run").await;
+        add_doc(&sender, 3, "lazy dog sleeps").await;
+
+        let (keys, _) = sender
+            .search(
+                make_index_key(),
+                r"/\w*fox\w*/".into(),
+                Limit::from(std::num::NonZeroUsize::new(10).unwrap()),
+            )
+            .await
+            .unwrap();
+
+        // `firefoxes` needs both `\w*` to match; no term of `lazy dog sleeps` matches.
+        assert_eq!(keys, vec![PrimaryKey::from(vec![CqlValue::BigInt(2)])]);
+    }
+
+    #[rstest]
+    #[timeout(Duration::from_secs(10))]
+    #[tokio::test]
+    async fn over_limit_regex_query_is_rejected() {
+        let table = make_table_with_keys();
+        let sender = make_sender(table);
+
+        add_doc(&sender, 1, "quick Fox jumps").await;
+
+        let err = sender
+            .search(
+                make_index_key(),
+                "/(a?){2000}/".into(),
+                Limit::from(std::num::NonZeroUsize::new(10).unwrap()),
+            )
+            .await
+            .expect_err("over-limit regex should be rejected");
+
+        // 2,000 copies of `a?` are over the expanded character limit, so the query is rejected
+        // before tantivy compiles the regex.
+        assert_eq!(
+            err.to_string(),
+            "fts: failed to parse query: Unsupported query: the regexes of a query are too complex"
+        );
     }
 }
