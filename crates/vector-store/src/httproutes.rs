@@ -20,6 +20,8 @@ use crate::distance;
 use crate::engine::Engine;
 use crate::fts_index::FtsIndex;
 use crate::fts_index::FtsIndexExt;
+use crate::highlight_body::HighlightBody;
+use crate::highlight_body::finish_reading;
 use crate::indexes;
 use crate::indexes::Indexes;
 use crate::info::Info;
@@ -74,7 +76,6 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::RwLock;
-use tokio::sync::mpsc;
 use tokio::sync::mpsc::Sender;
 use tower_http::trace::TraceLayer;
 use tracing::debug;
@@ -1208,6 +1209,9 @@ The index is used only to analyze the query and to weight its terms by their doc
 rarer terms when picking which fragment of a long text to show. \
 Highlights are returned in the same order as the requested documents. \
 A document that matches no query term yields `null`. \
+The body is read as a stream, one document at a time, so it has no overall size limit beyond 640 MiB; \
+the query may be at most 2 MiB and each document 100 MiB, and a request may carry at most 1000 documents. \
+`query` has to come before `documents`, so that highlighting can start at the first document. \
 If TLS is enabled on the server, clients must connect using a HTTPS protocol.",
     params(
         ("keyspace" = httpapi::KeyspaceName, Path, description = "The name of the ScyllaDB keyspace containing the index."),
@@ -1222,13 +1226,25 @@ If TLS is enabled on the server, clients must connect using a HTTPS protocol.",
         ),
         (
             status = 400,
-            description = "Bad request. Possible causes: malformed input, unparsable query, or missing required fields.",
+            description = "Bad request. Possible causes: malformed input, unparsable query, missing required fields, or an unknown field nested more than 127 levels deep.",
             content_type = "application/json",
             body = ErrorMessage
         ),
         (
             status = 403,
             description = "Forbidden. TLS is enabled in the configuration, but the client connected over plain HTTP.",
+            content_type = "application/json",
+            body = ErrorMessage
+        ),
+        (
+            status = 413,
+            description = "Payload too large. The query is over 2 MiB or a document is over 100 MiB, the request carries more than 1000 documents, a field name is over 4 KiB, or the body is over 640 MiB.",
+            content_type = "application/json",
+            body = ErrorMessage
+        ),
+        (
+            status = 415,
+            description = "Unsupported media type. The request has no JSON `Content-Type` header (`application/json` or `application/*+json`).",
             content_type = "application/json",
             body = ErrorMessage
         ),
@@ -1240,7 +1256,7 @@ If TLS is enabled on the server, clients must connect using a HTTPS protocol.",
         ),
         (
             status = 422,
-            description = "Index cannot be served. Possible causes: the index exists in ScyllaDB, but its table has a primary key column of a type Vector Store does not support.",
+            description = "Unprocessable entity. Possible causes: the body is JSON but not a highlight request (a missing or duplicate field, or a value of the wrong type), or the index exists in ScyllaDB, but its table has a primary key column of a type Vector Store does not support.",
             content_type = "application/json",
             body = ErrorMessage
         ),
@@ -1260,15 +1276,16 @@ async fn post_index_highlight(
     State(state): State<RoutesInnerState>,
     extensions: Extensions,
     Path((keyspace, index_name)): Path<(httpapi::KeyspaceName, httpapi::IndexName)>,
-    extract::Json(request): extract::Json<httpapi::PostIndexHighlightRequest>,
+    body: HighlightBody,
 ) -> Response {
     let keyspace: crate::KeyspaceName = keyspace.into();
     let index_name: crate::IndexName = index_name.into();
     if let Some(resp) = check_insecure_tls(state.use_tls, &extensions, "post_index_highlight") {
+        body.discard();
         return resp;
     }
 
-    let timer = state
+    let _timer = state
         .metrics
         .latency
         .with_label_values(&[keyspace.as_ref(), index_name.as_ref(), OP_HIGHLIGHT])
@@ -1279,8 +1296,7 @@ async fn post_index_highlight(
     let serving_or_progress = {
         let indexes = state.indexes.read().unwrap();
         let Some(entry) = indexes.get_fts(&index_key) else {
-            timer.observe_duration();
-
+            body.discard();
             return missing_index_response(&indexes, &index_key, "post_index_highlight");
         };
         if entry.status() == crate::node_state::IndexStatus::Serving {
@@ -1301,16 +1317,17 @@ async fn post_index_highlight(
     {
         Ok(sender) => sender,
         Err(resp) => {
-            timer.observe_duration();
+            body.discard();
             return resp;
         }
     };
 
-    let result = highlight_documents(&fts_sender, index_key, request).await;
-
-    timer.observe_duration();
-
-    match result {
+    let (query, documents, end) = match body.start_reading().await {
+        Ok(started) => started,
+        Err(err) => return err.into_response(),
+    };
+    let mut excerpts = match fts_sender.highlight(index_key, query, documents).await {
+        Ok(excerpts) => excerpts,
         Err(err) => {
             let msg = format!("index.highlight request error: {err}");
             debug!("post_index_highlight: {msg}");
@@ -1319,46 +1336,21 @@ async fn post_index_highlight(
             } else {
                 StatusCode::INTERNAL_SERVER_ERROR
             };
-            (status, msg).into_response()
+            return (status, msg).into_response();
         }
-        Ok(highlights) => (
+    };
+    let mut highlights = Vec::new();
+    while let Some(excerpt) = excerpts.recv().await {
+        highlights.push(excerpt);
+    }
+    match finish_reading(end, highlights.len()).await {
+        Ok(()) => (
             StatusCode::OK,
             response::Json(httpapi::PostIndexHighlightResponse { highlights }),
         )
             .into_response(),
+        Err(err) => err.into_response(),
     }
-}
-
-/// Highlights the documents of `request` through the FTS index, in their order.
-async fn highlight_documents(
-    fts_sender: &Sender<FtsIndex>,
-    index_key: IndexKey,
-    request: httpapi::PostIndexHighlightRequest,
-) -> anyhow::Result<Vec<Option<String>>> {
-    let count = request.documents.len();
-    let (documents_tx, documents) = mpsc::channel(count.max(1));
-    for document in request.documents {
-        // The channel holds every document, so this doesn't wait for the index.
-        documents_tx
-            .send(document)
-            .await
-            .map_err(|_| anyhow::anyhow!("the FTS index stopped taking documents"))?;
-    }
-    drop(documents_tx);
-
-    let mut excerpts = fts_sender
-        .highlight(index_key, request.query, documents)
-        .await?;
-    let mut highlights = Vec::with_capacity(count);
-    while let Some(excerpt) = excerpts.recv().await {
-        highlights.push(excerpt);
-    }
-    anyhow::ensure!(
-        highlights.len() == count,
-        "highlighted {} of {count} documents",
-        highlights.len()
-    );
-    Ok(highlights)
 }
 
 #[utoipa::path(
