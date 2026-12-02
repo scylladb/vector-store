@@ -10,6 +10,7 @@ use std::collections::btree_map;
 use std::mem;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::RwLock;
 use std::time::Duration;
 
@@ -29,6 +30,7 @@ use tantivy::schema::Schema;
 use tantivy::schema::TextOptions;
 use tantivy::tokenizer::TextAnalyzer;
 use tokio::sync::Notify;
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
@@ -48,6 +50,19 @@ use crate::worker::WorkerExt;
 
 pub(crate) const COMMIT_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const MAX_UNCOMMITTED_THRESHOLD: usize = 10_000;
+
+/// Indexing threads shared by the writers of all the indexes, one per worker.
+/// A writer holds one while it lives, so they cap the writers alive at once.
+struct IndexingThreads {
+    pool: Semaphore,
+}
+
+fn indexing_threads() -> &'static IndexingThreads {
+    static THREADS: OnceLock<IndexingThreads> = OnceLock::new();
+    THREADS.get_or_init(|| IndexingThreads {
+        pool: Semaphore::new(perf::num_workers().into()),
+    })
+}
 
 struct Writer {
     writer: IndexWriter,
@@ -447,9 +462,10 @@ fn apply(index: &Index, key: &IndexKey, writer: &mut Writer, mutations: Vec<Muta
 }
 
 /// Flushes the buffered changes of the index with a writer that lives only for the session.
-/// Tantivy merges the segments of the index while the writer lives, so the writer stays
-/// until nothing is left to merge. Only the flushes run on the worker; the session itself
-/// waits without holding a thread, so a flush never waits for a merge.
+/// The session waits for an indexing thread before it creates the writer. Tantivy merges
+/// the segments of the index while the writer lives, so the writer stays until nothing
+/// is left to merge. Only the flushes run on the worker; the session itself waits
+/// without blocking a worker thread, so a flush never waits for a merge.
 async fn write_session(
     index: Arc<Index>,
     key: IndexKey,
@@ -460,8 +476,19 @@ async fn write_session(
         let session = index.session.lock().unwrap();
         session.state == WriteSessionState::Requested || session.mutations.len() >= commit_threshold
     };
+    let threads = indexing_threads();
 
     loop {
+        // The indexing thread of the writer, held from before the writer is created until after
+        // it is dropped.
+        let _thread = tokio::select! {
+            biased;
+            _ = index.handle.closed() => {
+                index.session.lock().unwrap().state = WriteSessionState::Idle;
+                return;
+            }
+            thread = threads.pool.acquire() => thread.unwrap(),
+        };
         let created = tokio::task::spawn_blocking({
             let index = Arc::clone(&index);
             move || Writer::new(&index.index)
@@ -872,5 +899,45 @@ mod tests {
         commit_until_searchable(&indexes, rx).await;
 
         assert_eq!(indexes.count(&key), 2);
+    }
+
+    #[rstest]
+    #[timeout(Duration::from_secs(10))]
+    #[tokio::test]
+    async fn writers_alive_never_exceed_the_cap() {
+        // More indexes are written at once than the cap allows, which is one
+        // writer on a test runtime, so their writers have to take turns.
+        let cap = usize::from(perf::num_workers());
+        let key = make_index_key();
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut all_indexes = Vec::new();
+        for _ in 0..cap + 2 {
+            let mut indexes = make_indexes().await;
+            // Reaching the threshold starts the write of the index.
+            for primary in 0..TEST_COMMIT_THRESHOLD as u64 {
+                indexes
+                    .add_document(
+                        primary.into(),
+                        "text".into(),
+                        AsyncInProgress::fullscan(tx.clone()),
+                    )
+                    .await;
+            }
+            all_indexes.push(indexes);
+        }
+        drop(tx);
+        let indexes = all_indexes
+            .iter()
+            .map(|indexes| indexes.get(&key).unwrap())
+            .collect::<Vec<_>>();
+
+        let mut peak = 0;
+        while rx.try_recv() != Err(mpsc::error::TryRecvError::Disconnected) {
+            let alive = indexes.iter().filter(|index| has_writer(index)).count();
+            peak = peak.max(alive);
+            tokio::task::yield_now().await;
+        }
+
+        assert!((1..=cap).contains(&peak), "{peak} writers alive at once");
     }
 }
