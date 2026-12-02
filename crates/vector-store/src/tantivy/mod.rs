@@ -28,6 +28,7 @@ use tantivy::schema::INDEXED;
 use tantivy::schema::Schema;
 use tantivy::schema::TextOptions;
 use tantivy::tokenizer::TextAnalyzer;
+use tokio::sync::Notify;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
@@ -57,7 +58,8 @@ struct Writer {
 impl Writer {
     fn new(index: &tantivy::Index) -> anyhow::Result<Self> {
         let options = IndexWriterOptions::builder()
-            .num_worker_threads(perf::num_workers().into())
+            .num_worker_threads(1)
+            .num_merge_threads(1)
             .build();
         let writer = index
             .writer_with_options(options)
@@ -91,6 +93,23 @@ impl Writer {
             opstamp,
             mem::take(&mut self.uncommitted_docs_in_progress_guards),
         ))
+    }
+
+    /// Waits for the merges of the writer and drops it.
+    fn finish(self) -> tantivy::Result<()> {
+        self.writer.wait_merging_threads()
+    }
+
+    /// Whether the merge policy still has segments of the index to merge. Tantivy merges
+    /// them while the writer lives and saves the index metadata after each merge.
+    fn has_merges_left(&self, index: &tantivy::Index) -> bool {
+        index.searchable_segment_metas().is_ok_and(|segments| {
+            !self
+                .writer
+                .get_merge_policy()
+                .compute_merge_candidates(&segments)
+                .is_empty()
+        })
     }
 
     fn uncommitted_docs(&self) -> usize {
@@ -254,8 +273,12 @@ struct WriteSession {
 
 pub(crate) struct Index {
     pub(crate) index: tantivy::Index,
-    writer: RwLock<Writer>,
     session: Mutex<WriteSession>,
+    // Wakes the write session when a flush is requested or the index metadata changes.
+    wake: Arc<Notify>,
+    _meta_watch: WatchHandle,
+    // Closed once the handle of the index is dropped.
+    handle: watch::Sender<()>,
     pub(crate) reader: Reader,
     pub(crate) schema: Schema,
 }
@@ -291,11 +314,20 @@ impl Index {
                 .map_err(|e| anyhow!("tantivy: failed to create index: {e}"))?;
         index.tokenizers().register(tokenizer_name, tokenizer);
         let reader = Reader::new(&index, key, worker)?;
-        let writer = RwLock::new(Writer::new(&index)?);
+        let wake = Arc::new(Notify::new());
+        let meta_watch = index
+            .directory()
+            .watch(WatchCallback::new({
+                let wake = Arc::clone(&wake);
+                move || wake.notify_one()
+            }))
+            .map_err(|e| anyhow!("tantivy: failed to watch index metas: {e}"))?;
         Ok(Self {
             index,
-            writer,
             session: Mutex::new(WriteSession::default()),
+            wake,
+            _meta_watch: meta_watch,
+            handle: watch::Sender::new(()),
             reader,
             schema,
         })
@@ -310,22 +342,24 @@ impl Index {
         let mut session = self.session.lock().unwrap();
         let buffered = !session.mutations.is_empty();
 
-        if !buffered {
-            return false;
-        }
-
         // A new write session starts when none is running, otherwise the running one
         // is asked to flush.
-        if session.state == WriteSessionState::Idle {
-            tokio::spawn(write_session(
-                Arc::clone(self),
-                key.clone(),
-                worker.clone(),
-                commit_threshold,
-            ));
+        match session.state {
+            WriteSessionState::Idle => {
+                if !buffered {
+                    return false;
+                }
+                tokio::spawn(write_session(
+                    Arc::clone(self),
+                    key.clone(),
+                    worker.clone(),
+                    commit_threshold,
+                ));
+            }
+            _ => self.wake.notify_one(),
         }
         session.state = WriteSessionState::Requested;
-        true
+        buffered
     }
 }
 
@@ -412,39 +446,91 @@ fn apply(index: &Index, key: &IndexKey, writer: &mut Writer, mutations: Vec<Muta
     commit(index, key, writer);
 }
 
-/// Flushes the buffered changes of the index on the worker until no flush is requested.
+/// Flushes the buffered changes of the index with a writer that lives only for the session.
+/// Tantivy merges the segments of the index while the writer lives, so the writer stays
+/// until nothing is left to merge. Only the flushes run on the worker; the session itself
+/// waits without holding a thread, so a flush never waits for a merge.
 async fn write_session(
     index: Arc<Index>,
     key: IndexKey,
     worker: async_channel::Sender<Worker>,
     commit_threshold: usize,
 ) {
+    let ready = |index: &Index| {
+        let session = index.session.lock().unwrap();
+        session.state == WriteSessionState::Requested || session.mutations.len() >= commit_threshold
+    };
+
     loop {
-        let mutations = {
-            let mut session = index.session.lock().unwrap();
-            session.state = WriteSessionState::Running;
-            mem::take(&mut session.mutations)
+        let created = tokio::task::spawn_blocking({
+            let index = Arc::clone(&index);
+            move || Writer::new(&index.index)
+        });
+        let mut writer = match created.await.unwrap_or_else(|err| Err(err.into())) {
+            Ok(writer) => writer,
+            Err(err) => {
+                error!("{err} for {key}");
+                // The changes stay pending for the next flush, which starts a new session.
+                index.session.lock().unwrap().state = WriteSessionState::Idle;
+                return;
+            }
         };
-        let (done_tx, done_rx) = oneshot::channel();
-        worker
-            .spawn_blocking({
-                let index = Arc::clone(&index);
-                let key = key.clone();
-                move || {
-                    let mut writer = index.writer.write().unwrap();
-                    if !mutations.is_empty() || writer.uncommitted_docs() > 0 {
-                        apply(&index, &key, &mut writer, mutations);
-                    }
-                    _ = done_tx.send(());
+
+        loop {
+            let mutations = {
+                let mut session = index.session.lock().unwrap();
+                session.state = WriteSessionState::Running;
+                mem::take(&mut session.mutations)
+            };
+            if !mutations.is_empty() || writer.uncommitted_docs() > 0 {
+                let (done_tx, done_rx) = oneshot::channel();
+                worker
+                    .spawn_blocking({
+                        let index = Arc::clone(&index);
+                        let key = key.clone();
+                        move || {
+                            apply(&index, &key, &mut writer, mutations);
+                            _ = done_tx.send(writer);
+                        }
+                    })
+                    .await;
+                let Ok(written) = done_rx.await else {
+                    index.session.lock().unwrap().state = WriteSessionState::Idle;
+                    return;
+                };
+                writer = written;
+            }
+
+            while !ready(&index) && !index.handle.is_closed() {
+                if !writer.has_merges_left(&index.index) && writer.uncommitted_docs() == 0 {
+                    break;
                 }
-            })
-            .await;
-        if done_rx.await.is_err() {
-            index.session.lock().unwrap().state = WriteSessionState::Idle;
-            return;
+                tokio::select! {
+                    _ = index.wake.notified() => {}
+                    _ = index.handle.closed() => {}
+                }
+            }
+            if !ready(&index) {
+                break;
+            }
+        }
+
+        let closed = index.handle.is_closed();
+        // The writer goes once its merges are done. Those of a closed index are abandoned.
+        let finished = tokio::task::spawn_blocking(move || {
+            if closed {
+                return Ok(());
+            }
+            writer.finish()
+        });
+        if let Ok(Err(err)) = finished.await {
+            error!("tantivy: failed to stop writer for {key}: {err}");
         }
         let mut session = index.session.lock().unwrap();
-        if session.state == WriteSessionState::Running && session.mutations.len() < commit_threshold
+        // The session ends when there is nothing to flush now.
+        if session.mutations.is_empty()
+            || (session.state == WriteSessionState::Running
+                && session.mutations.len() < commit_threshold)
         {
             session.state = WriteSessionState::Idle;
             return;
@@ -482,6 +568,7 @@ fn spawn_mutations(
 struct IndexHandle {
     index: Arc<Index>,
     mutations: mpsc::Sender<Mutation>,
+    _open: watch::Receiver<()>,
 }
 
 /// The tantivy indexes of one index key, one per index id.
@@ -608,7 +695,11 @@ where
                             self.worker.clone(),
                             self.commit_threshold,
                         );
-                        entry.insert(IndexHandle { index, mutations })
+                        entry.insert(IndexHandle {
+                            _open: index.handle.subscribe(),
+                            index,
+                            mutations,
+                        })
                     }
                     Err(err) => {
                         error!("tantivy: failed to create index for {}: {err}", self.key);
@@ -687,5 +778,99 @@ pub(crate) mod test_support {
             }
         });
         tx
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use tantivy::directory::INDEX_WRITER_LOCK;
+    use tantivy::schema::TEXT;
+    use tantivy::tokenizer::SimpleTokenizer;
+
+    use super::test_support::make_index_key;
+    use super::test_support::make_memory_actor;
+    use super::test_support::make_table_with_keys;
+    use super::*;
+    use crate::table::MockTableSearch;
+    use crate::worker;
+
+    const TEST_COMMIT_THRESHOLD: usize = 3;
+    const TEST_COMMIT_INTERVAL: Duration = Duration::from_millis(50);
+
+    async fn make_indexes() -> Indexes<
+        MockTableSearch,
+        impl Fn(&IndexKey, async_channel::Sender<Worker>) -> anyhow::Result<Index>,
+    > {
+        Indexes::new(
+            make_index_key(),
+            make_table_with_keys(),
+            worker::new(),
+            make_memory_actor(Allocate::Can),
+            Duration::from_secs(3600),
+            TEST_COMMIT_THRESHOLD,
+            |key, worker| {
+                Index::new(
+                    build_schema(TEXT),
+                    "default",
+                    TextAnalyzer::from(SimpleTokenizer::default()),
+                    key,
+                    worker,
+                )
+            },
+        )
+        .await
+    }
+
+    async fn commit_until_searchable(
+        indexes: &Indexes<
+            MockTableSearch,
+            impl Fn(&IndexKey, async_channel::Sender<Worker>) -> anyhow::Result<Index>,
+        >,
+        mut searchable: mpsc::Receiver<()>,
+    ) {
+        loop {
+            indexes.commit_or_reload().await;
+            let recv = tokio::time::timeout(TEST_COMMIT_INTERVAL, searchable.recv());
+            if recv.await.is_ok() {
+                return;
+            }
+        }
+    }
+
+    fn has_writer(index: &Index) -> bool {
+        // A writer holds the writer lock of its index, which is a file in the directory.
+        index
+            .index
+            .directory()
+            .exists(&INDEX_WRITER_LOCK.filepath)
+            .unwrap()
+    }
+
+    #[rstest]
+    #[timeout(Duration::from_secs(10))]
+    #[tokio::test]
+    async fn idle_index_holds_no_writer() {
+        let mut indexes = make_indexes().await;
+        let key = make_index_key();
+
+        let (tx, rx) = mpsc::channel(1);
+        indexes
+            .add_document(1.into(), "first".into(), AsyncInProgress::fullscan(tx))
+            .await;
+        commit_until_searchable(&indexes, rx).await;
+        let index = indexes.get(&key).unwrap();
+        while has_writer(&index) {
+            tokio::time::sleep(TEST_COMMIT_INTERVAL).await;
+        }
+
+        // The next write gets a writer again.
+        let (tx, rx) = mpsc::channel(1);
+        indexes
+            .add_document(2.into(), "second".into(), AsyncInProgress::fullscan(tx))
+            .await;
+        commit_until_searchable(&indexes, rx).await;
+
+        assert_eq!(indexes.count(&key), 2);
     }
 }
