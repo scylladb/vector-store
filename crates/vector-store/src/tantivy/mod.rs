@@ -12,6 +12,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::RwLock;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -29,8 +31,10 @@ use tantivy::schema::INDEXED;
 use tantivy::schema::Schema;
 use tantivy::schema::TextOptions;
 use tantivy::tokenizer::TextAnalyzer;
+use tokio::sync::AcquireError;
 use tokio::sync::Notify;
 use tokio::sync::Semaphore;
+use tokio::sync::SemaphorePermit;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
@@ -56,13 +60,41 @@ pub(crate) const MAX_UNCOMMITTED_THRESHOLD: usize = 10_000;
 /// alive at once.
 struct IndexingThreads {
     pool: Semaphore,
+    // The write sessions waiting for the thread of a writer.
+    waiting: AtomicUsize,
 }
 
 fn indexing_threads() -> &'static IndexingThreads {
     static THREADS: OnceLock<IndexingThreads> = OnceLock::new();
     THREADS.get_or_init(|| IndexingThreads {
         pool: Semaphore::new(perf::num_workers().into()),
+        waiting: AtomicUsize::new(0),
     })
+}
+
+impl IndexingThreads {
+    /// Waits for the thread of a writer.
+    async fn acquire(&self) -> Result<SemaphorePermit<'_>, AcquireError> {
+        struct Waiting<'a>(&'a AtomicUsize);
+
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+
+        if let Ok(thread) = self.pool.try_acquire() {
+            return Ok(thread);
+        }
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        let _waiting = Waiting(&self.waiting);
+        self.pool.acquire().await
+    }
+
+    /// Whether a write session waits for a thread, all of which the writers alive hold.
+    fn awaited(&self) -> bool {
+        self.waiting.load(Ordering::Relaxed) > 0
+    }
 }
 
 struct Writer {
@@ -463,11 +495,12 @@ fn apply(index: &Index, key: &IndexKey, writer: &mut Writer, mutations: Vec<Muta
     commit(index, key, writer);
 }
 
-/// A write session: flushes the pending changes with a writer that lives only for the session.
-/// The session waits for an indexing thread before it creates the writer. Tantivy merges
-/// the segments of the index while the writer lives, so the writer stays until nothing
-/// is left to merge. Only the flushes run on the worker; the session itself waits
-/// without holding a thread, so a flush never waits for a merge.
+/// A write session: flushes the pending changes of the index, in turns. A turn waits
+/// for an indexing thread and creates a writer. Tantivy merges the segments of the index
+/// while the writer lives, so the writer stays until nothing is left to merge. When other
+/// sessions wait for a thread, the turn ends after a commit instead, once the merges
+/// of the writer are done, so that the sessions take turns. Only the flushes run
+/// on the worker; the session itself waits without holding a thread.
 async fn write_session(
     index: Arc<Index>,
     key: IndexKey,
@@ -482,7 +515,7 @@ async fn write_session(
     loop {
         // The indexing thread of the writer, held from before the writer is created until after
         // it is dropped.
-        let _thread = threads.pool.acquire().await;
+        let _thread = threads.acquire().await;
         let created = tokio::task::spawn_blocking({
             let index = Arc::clone(&index);
             move || Writer::new(&index.index)
@@ -530,13 +563,16 @@ async fn write_session(
                     _ = index.handle.closed() => {}
                 }
             }
-            if !ready(&index) {
+            // A writer with nothing left behind by a failed commit can go.
+            let gives_way = threads.awaited() && writer.uncommitted_docs() == 0;
+            if !ready(&index) || gives_way {
                 break;
             }
         }
 
         let closed = index.handle.is_closed();
-        // The writer goes once its merges are done. Those of a closed index are abandoned.
+        // The writer goes once its merges are done, which a session that gives way waits
+        // for here. The merges of a closed index are abandoned.
         let finished = tokio::task::spawn_blocking(move || {
             if closed {
                 return Ok(());
@@ -913,6 +949,41 @@ mod tests {
         commit_until_searchable(&indexes, rx).await;
 
         assert_eq!(indexes.count(&key), 2);
+    }
+
+    #[rstest]
+    #[timeout(Duration::from_secs(20))]
+    #[tokio::test]
+    async fn index_written_without_a_break_gives_way_to_another() {
+        // The runtime of a test has one worker, so the indexes share one indexing thread.
+        let mut busy = make_indexes(RamDirectory::create()).await;
+        let mut other = make_indexes(RamDirectory::create()).await;
+        let key = make_index_key();
+
+        let (busy_tx, _busy_rx) = mpsc::channel(1);
+        let write_busy = async {
+            for primary in 0u64.. {
+                busy.add_document(
+                    primary.into(),
+                    "text".into(),
+                    AsyncInProgress::fullscan(busy_tx.clone()),
+                )
+                .await;
+            }
+        };
+        let (tx, rx) = mpsc::channel(1);
+        let write_other = async {
+            other
+                .add_document(0.into(), "text".into(), AsyncInProgress::fullscan(tx))
+                .await;
+            commit_until_searchable(&other, rx).await;
+        };
+        tokio::select! {
+            _ = write_busy => {}
+            _ = write_other => {}
+        }
+
+        assert_eq!(other.count(&key), 1);
     }
 
     #[tokio::test]
