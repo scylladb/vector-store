@@ -24,13 +24,10 @@ use tracing::info;
 const FINE_GRAINED_CDC_MAX_LATENCY: Duration = Duration::from_secs(2);
 const CDC_MAX_LATENCY: Duration = Duration::from_secs(60);
 const CDC_ACTOR_STOP_TIMEOUT: Duration = Duration::from_secs(10);
-const TTL_EXPIRATION_TIMEOUT: Duration = Duration::from_secs(10);
+const TTL_LIFETIME: i64 = 10;
+const TTL_EXPIRATION_TIMEOUT: Duration = Duration::from_secs(TTL_LIFETIME as u64 * 2);
 
-e2etest::group!(
-    name = cdc_direct,
-    fixtures = (FixtureDirect),
-    parent = crate::validator
-);
+e2etest::group!(name = cdc_direct, fixtures = (FixtureDirect));
 
 struct FixtureDirect {
     actors: Arc<TestActors>,
@@ -47,12 +44,6 @@ impl e2etest::Fixture for FixtureDirect {
         cleanup(&self.actors).await;
     }
 }
-
-e2etest::group!(
-    name = cdc_proxy,
-    fixtures = (FixtureProxy),
-    parent = crate::validator
-);
 
 struct FixtureProxy {
     actors: Arc<TestActors>,
@@ -207,6 +198,7 @@ async fn cdc_update_visible_immediately(actors: Arc<TestActors>) {
 
     info!("finished");
 }
+
 fn now_epoch_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -458,11 +450,13 @@ async fn cdc_lwt_delete_visible(actors: Arc<TestActors>) {
 /// DROP + CREATE of the same index), old CDC actors must terminate. If
 /// they are orphaned, the same index ends up with multiple CDC readers
 /// running concurrently, which is the symptom observed in the field.
-#[e2etest::test(group = cdc_direct)]
-async fn recreating_index_terminates_old_cdc_actors(actors: Arc<TestActors>) {
+#[e2etest::test]
+async fn recreating_index_terminates_old_cdc_actors(fixture: Arc<FixtureDirect>) {
     info!("started");
 
-    let (session, clients) = prepare_connection_single_vs(&actors).await;
+    let actors = &fixture.actors;
+
+    let (session, clients) = prepare_connection_single_vs(actors).await;
     let client = &clients[0];
 
     let keyspace = create_keyspace(&session).await;
@@ -575,9 +569,9 @@ async fn cql_per_row_ttl_expires_from_index(actors: Arc<TestActors>) {
     )
     .await;
 
-    // Expire 5 seconds from now — enough time to build the index and
+    // Expire TTL_LIFETIME seconds from now — enough time to build the index and
     // observe all 5 rows before the expiration service deletes them.
-    let expire_at = now_epoch_secs() + 5;
+    let expire_at = now_epoch_secs() + TTL_LIFETIME;
 
     info!("Insert 3 rows with near-future expiration and 2 rows without expiration");
     for pk in 0..3 {
@@ -750,7 +744,7 @@ async fn cql_per_row_ttl_added_to_indexed_rows_expires(actors: Arc<TestActors>) 
     // Add a per-row TTL to 3 of the already-indexed rows. Compute the deadline
     // only now, once the index is confirmed serving, so the rows do not expire
     // before the update lands. The other 2 rows (pk=3,4) keep no TTL.
-    let expire_at = now_epoch_secs() + 5;
+    let expire_at = now_epoch_secs() + TTL_LIFETIME;
     info!("Add per-row TTL to 3 already-indexed rows (pk=0,1,2)");
     for pk in 0..3 {
         session
@@ -1024,11 +1018,13 @@ async fn skip_null_target(actors: Arc<TestActors>) {
 /// 5. Wait for the CDC reader to stop and start again, indicating that it retried after the error.
 /// 6. Remove the error injection and wait for the index to be built successfully.
 /// 7. Drop the keyspace.
-#[e2etest::test(group = cdc_proxy)]
-async fn reader_retries_after_error(actors: Arc<TestActors>) {
+#[e2etest::test]
+async fn reader_retries_after_error(fixture: Arc<FixtureProxy>) {
     info!("started");
 
-    let (session, clients) = prepare_connection_single_vs_no_tls(&actors).await;
+    let actors = &fixture.actors;
+
+    let (session, clients) = prepare_connection_single_vs_no_tls(actors).await;
     let client = clients.first().unwrap();
 
     let keyspace = create_keyspace(&session).await;
