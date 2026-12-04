@@ -10,14 +10,22 @@
 //! at once. The RAM directory's locks are files, and a blocking take of a held one retries every
 //! 100 ms, so one of the two slept 100 ms. Like Tantivy's file system directory with its OS lock,
 //! this one waits on a condition variable; it still gives up after 10 s.
+//!
+//! The directory also refuses writes once its index is dropped. Tantivy cannot stop a merge,
+//! while a merge that fails to write ends at once.
 
 use std::io;
+use std::io::BufWriter;
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::PoisonError;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
+use tantivy::directory::AntiCallToken;
 use tantivy::directory::Directory;
 use tantivy::directory::DirectoryLock;
 use tantivy::directory::FileHandle;
@@ -25,6 +33,7 @@ use tantivy::directory::FileSlice;
 use tantivy::directory::Lock;
 use tantivy::directory::META_LOCK;
 use tantivy::directory::RamDirectory;
+use tantivy::directory::TerminatingWrite;
 use tantivy::directory::WatchCallback;
 use tantivy::directory::WatchHandle;
 use tantivy::directory::WritePtr;
@@ -36,11 +45,50 @@ use tantivy::directory::error::OpenWriteError;
 /// As long as Tantivy's own wait: 100 tries, 100 ms apart.
 const META_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// `RamDirectory` with an in-memory meta lock; clones share the files and the lock.
+/// `RamDirectory` with an in-memory meta lock; clones share the files, the lock and
+/// whether the directory is closed.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MemoryDirectory {
     files: RamDirectory,
     meta_lock: Arc<MetaLock>,
+    closed: Arc<AtomicBool>,
+}
+
+impl MemoryDirectory {
+    /// Makes every later write fail.
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+    }
+}
+
+fn check_open(closed: &AtomicBool) -> io::Result<()> {
+    if closed.load(Ordering::Relaxed) {
+        return Err(io::Error::other("the index is dropped"));
+    }
+    Ok(())
+}
+
+/// A file that fails to write once its directory is closed.
+struct File {
+    file: Box<dyn TerminatingWrite + Send + Sync>,
+    closed: Arc<AtomicBool>,
+}
+
+impl Write for File {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        check_open(&self.closed)?;
+        self.file.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl TerminatingWrite for File {
+    fn terminate_ref(&mut self, token: AntiCallToken) -> io::Result<()> {
+        self.file.terminate_ref(token)
+    }
 }
 
 #[cfg(test)]
@@ -119,7 +167,21 @@ impl Directory for MemoryDirectory {
     }
 
     fn open_write(&self, path: &Path) -> Result<WritePtr, OpenWriteError> {
-        self.files.open_write(path)
+        let io_error = |io_error| OpenWriteError::IoError {
+            io_error: Arc::new(io_error),
+            filepath: path.to_path_buf(),
+        };
+        check_open(&self.closed).map_err(io_error)?;
+        // The file is buffered once, here.
+        let file = self
+            .files
+            .open_write(path)?
+            .into_inner()
+            .map_err(|err| io_error(err.into_error()))?;
+        Ok(BufWriter::new(Box::new(File {
+            file,
+            closed: Arc::clone(&self.closed),
+        })))
     }
 
     fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
@@ -127,6 +189,7 @@ impl Directory for MemoryDirectory {
     }
 
     fn atomic_write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        check_open(&self.closed)?;
         self.files.atomic_write(path, data)
     }
 
@@ -226,6 +289,25 @@ mod tests {
         let _meta = directory.acquire_lock(&META_LOCK).unwrap();
         drop(held);
         assert!(directory.acquire_lock(&writer_lock()).is_ok());
+    }
+
+    /// A closed directory fails the writes to its files, those opened before included.
+    #[test]
+    fn a_closed_directory_refuses_writes() {
+        let directory = MemoryDirectory::default();
+        let meta = Path::new("meta");
+        directory.atomic_write(meta, b"kept").unwrap();
+        let mut file = directory.open_write(Path::new("open")).unwrap();
+        file.write_all(b"written").unwrap();
+        file.flush().unwrap();
+
+        directory.clone().close();
+
+        file.write_all(b"refused").unwrap();
+        assert!(file.flush().is_err());
+        assert!(directory.open_write(Path::new("new")).is_err());
+        assert!(directory.atomic_write(meta, b"").is_err());
+        assert_eq!(directory.atomic_read(meta).unwrap(), b"kept");
     }
 
     /// A reload that finds the meta lock held waits for it in the index's directory and goes on
