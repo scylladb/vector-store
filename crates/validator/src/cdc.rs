@@ -1193,37 +1193,30 @@ async fn cdc_indexing_lag_metric_exported(actors: Arc<TestActors>) {
     )
     .await;
 
-    // Scrape the /metrics endpoint and verify indexing_lag_seconds is present
-    // with the expected labels and at least one observation.
-    let metrics_output = wait_for_value(
-        || async {
-            let output = client.get_metrics_text().await;
-            output
-                .contains("# TYPE indexing_lag_seconds histogram")
-                .then_some(output)
-        },
-        "Waiting for indexing_lag_seconds histogram in /metrics output",
-        FINE_GRAINED_CDC_MAX_LATENCY,
-    )
-    .await;
-    assert!(
-        metrics_output.contains(&format!(r#"keyspace="{}""#, keyspace.as_ref())),
-        "expected keyspace label in indexing_lag_seconds metric:\n{metrics_output}"
-    );
-    assert!(
-        metrics_output.contains(&format!(r#"index_name="{}""#, index.index.as_ref())),
-        "expected index_name label in indexing_lag_seconds metric:\n{metrics_output}"
-    );
-    // The _count suffix confirms at least one observation was recorded.
-    let expected_count_line = format!(
-        r#"indexing_lag_seconds_count{{index_name="{}",keyspace="{}"}}"#,
+    // Wait until the scraped vector-store has recorded an observation for this index.
+    // The ANN query above does not prove it: it may be served by another vector-store.
+    // Only the series of this index and the node scraped do: the histogram's header may come
+    // from another test's index, and the series is exported with a count of 0 before the
+    // change is applied to the index.
+    let count_prefix = format!(
+        r#"indexing_lag_seconds_count{{index_name="{}",keyspace="{}"}} "#,
         index.index.as_ref(),
         keyspace.as_ref()
     );
-    assert!(
-        metrics_output.contains(&expected_count_line),
-        "expected indexing_lag_seconds_count with labels in /metrics output:\n{metrics_output}"
-    );
+    wait_for_value(
+        || async {
+            client
+                .get_metrics_text()
+                .await
+                .lines()
+                .find_map(|line| line.strip_prefix(&count_prefix))
+                .and_then(|count| count.parse::<f64>().ok())
+                .filter(|&count| count >= 1.0)
+        },
+        format!("{count_prefix}>= 1 in /metrics of {}", client.url()),
+        CDC_MAX_LATENCY,
+    )
+    .await;
 
     session
         .query_unpaged(format!("DROP KEYSPACE {keyspace}"), ())
