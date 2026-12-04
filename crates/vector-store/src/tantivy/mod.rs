@@ -342,14 +342,13 @@ impl Index {
         let mut session = self.session.lock().unwrap();
         let buffered = !session.mutations.is_empty();
 
-        if !buffered {
-            return false;
-        }
-
         // A new write session starts when none is running, otherwise the running one
         // is asked to flush.
         match session.state {
             WriteSessionState::Idle => {
+                if !buffered {
+                    return false;
+                }
                 tokio::spawn(write_session(
                     Arc::clone(self),
                     key.clone(),
@@ -360,7 +359,7 @@ impl Index {
             _ => self.wake.notify_one(),
         }
         session.state = WriteSessionState::Requested;
-        true
+        buffered
     }
 }
 
