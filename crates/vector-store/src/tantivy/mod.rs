@@ -367,6 +367,8 @@ pub(crate) struct Index {
     _meta_watch: WatchHandle,
     // Closed once the handle of the index is dropped.
     handle: watch::Sender<()>,
+    // Refuses writes once the handle of the index is dropped.
+    directory: memory_directory::MemoryDirectory,
     pub(crate) reader: Reader,
     pub(crate) schema: Schema,
 }
@@ -397,9 +399,12 @@ impl Index {
         key: &IndexKey,
         worker: async_channel::Sender<Worker>,
     ) -> anyhow::Result<Self> {
-        let index =
-            tantivy::Index::create(directory, schema.clone(), tantivy::IndexSettings::default())
-                .map_err(|e| anyhow!("tantivy: failed to create index: {e}"))?;
+        let index = tantivy::Index::create(
+            directory.clone(),
+            schema.clone(),
+            tantivy::IndexSettings::default(),
+        )
+        .map_err(|e| anyhow!("tantivy: failed to create index: {e}"))?;
         index.tokenizers().register(tokenizer_name, tokenizer);
         let reader = Reader::new(&index, key, worker)?;
         let wake = Arc::new(Notify::new());
@@ -416,6 +421,7 @@ impl Index {
             wake,
             _meta_watch: meta_watch,
             handle: watch::Sender::new(()),
+            directory,
             reader,
             schema,
         })
@@ -473,6 +479,8 @@ fn commit(index: &Index, key: &IndexKey, writer: &mut Writer) {
         Ok((commit_opstamp, guards)) => index
             .reader
             .drop_guards_when_searchable(commit_opstamp, guards),
+        // A dropped index refuses writes.
+        Err(_) if index.handle.is_closed() => {}
         Err(err) => error!("tantivy: failed to commit for {key}: {err}"),
     }
 }
@@ -519,6 +527,10 @@ enum Mutation {
 
 fn apply(index: &Index, key: &IndexKey, writer: &mut Writer, mutations: Vec<Mutation>) {
     for mutation in mutations {
+        // Nothing can be written to a dropped index.
+        if index.handle.is_closed() {
+            return;
+        }
         match mutation {
             Mutation::Add {
                 primary_id,
@@ -663,6 +675,13 @@ struct IndexHandle {
     index: Arc<Index>,
     mutations: mpsc::Sender<Mutation>,
     _open: watch::Receiver<()>,
+}
+
+impl Drop for IndexHandle {
+    fn drop(&mut self) {
+        // Ends the commits and merges of the index.
+        self.index.directory.close();
+    }
 }
 
 /// The tantivy indexes of one index key, one per index id.
@@ -877,6 +896,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
     use std::thread;
@@ -886,7 +906,9 @@ mod tests {
     use tantivy::directory::INDEX_WRITER_LOCK;
     use tantivy::directory::RamDirectory;
     use tantivy::schema::TEXT;
+    use tantivy::tokenizer::SimpleTokenizer;
 
+    use super::memory_directory::MemoryDirectory;
     use super::test_support::make_index_key;
     use super::test_support::make_memory_actor;
     use super::test_support::make_table_with_keys;
@@ -919,6 +941,8 @@ mod tests {
             wake,
             _meta_watch: meta_watch,
             handle: watch::Sender::new(()),
+            // Unused: the test picks the directory of the index.
+            directory: MemoryDirectory::default(),
             reader,
             schema,
         })
@@ -928,8 +952,13 @@ mod tests {
 
     /// Indexes that commit only when the test asks them to or on reaching the threshold.
     async fn make_indexes(directory: impl Directory + Clone) -> Indexes<MockTableSearch, NewIndex> {
-        let new_index: NewIndex =
-            Box::new(move |key, worker| new_index(directory.clone(), key, worker));
+        make_indexes_with(Box::new(move |key, worker| {
+            new_index(directory.clone(), key, worker)
+        }))
+        .await
+    }
+
+    async fn make_indexes_with(new_index: NewIndex) -> Indexes<MockTableSearch, NewIndex> {
         Indexes::new(
             make_index_key(),
             make_table_with_keys(),
@@ -990,6 +1019,32 @@ mod tests {
         commit_until_searchable(&indexes, rx).await;
 
         assert_eq!(indexes.count(&key), 2);
+    }
+
+    #[rstest]
+    #[timeout(Duration::from_secs(10))]
+    #[tokio::test]
+    async fn dropped_index_refuses_writes() {
+        let directory = MemoryDirectory::default();
+        let mut indexes = make_indexes_with(Box::new({
+            let directory = directory.clone();
+            move |key, worker| {
+                let tokenizer = TextAnalyzer::from(SimpleTokenizer::default());
+                let schema = build_schema(TEXT);
+                Index::with_directory(directory.clone(), schema, "default", tokenizer, key, worker)
+            }
+        }))
+        .await;
+        let (tx, rx) = mpsc::channel(1);
+        indexes
+            .add_document(1.into(), "first".into(), AsyncInProgress::fullscan(tx))
+            .await;
+        commit_until_searchable(&indexes, rx).await;
+
+        drop(indexes);
+
+        let written = directory.atomic_write(Path::new("file"), b"");
+        assert!(written.is_err());
     }
 
     #[rstest]
