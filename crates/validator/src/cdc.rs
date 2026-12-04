@@ -550,9 +550,10 @@ async fn recreating_index_terminates_old_cdc_actors(fixture: Arc<FixtureDirect>)
 /// Test that rows inserted with CQL per-row TTL are not returned by ANN
 /// queries after they expire, and that the index count decrements accordingly.
 ///
-/// 1. Create a table with a TTL column and insert rows — some already expired,
-///    some that will never expire.
-/// 2. Create an index and verify all rows are queryable via ANN.
+/// 1. Create a table with a TTL column, insert 2 rows that never expire and
+///    build an index over them.
+/// 2. Insert 3 rows with a near-future expiration and verify all 5 rows are
+///    indexed and queryable via ANN.
 /// 3. Wait for the expiration service to delete expired rows (via CDC).
 /// 4. Verify the index count drops and ANN queries return only non-TTL rows.
 #[e2etest::test(group = cdc_direct)]
@@ -569,23 +570,7 @@ async fn cql_per_row_ttl_expires_from_index(actors: Arc<TestActors>) {
     )
     .await;
 
-    // Expire TTL_LIFETIME seconds from now — enough time to build the index and
-    // observe all 5 rows before the expiration service deletes them.
-    let expire_at = now_epoch_secs() + TTL_LIFETIME;
-
-    info!("Insert 3 rows with near-future expiration and 2 rows without expiration");
-    for pk in 0..3 {
-        session
-            .query_unpaged(
-                format!(
-                    "INSERT INTO {table} (pk, v, expiration) VALUES ({pk}, [{v}, 0.0, 0.0], {expire_at})",
-                    v = pk as f32,
-                ),
-                (),
-            )
-            .await
-            .expect("failed to insert data with TTL");
-    }
+    info!("Insert 2 rows without expiration");
     for pk in 10..12 {
         session
             .query_unpaged(
@@ -604,10 +589,31 @@ async fn cql_per_row_ttl_expires_from_index(actors: Arc<TestActors>) {
     for client in &clients {
         let index_status = wait_for_index(client, &index).await;
         assert_eq!(
-            index_status.count, 5,
-            "Expected 5 vectors to be indexed before TTL expiry"
+            index_status.count, 2,
+            "Expected the 2 rows without TTL to be indexed"
         );
     }
+
+    // Compute the deadline only now, once every vector-store serves the index, so the
+    // TTL_LIFETIME window covers only the CDC propagation of the inserts below and not
+    // the index build, which takes longer when the tests of the group run concurrently.
+    let expire_at = now_epoch_secs() + TTL_LIFETIME;
+
+    info!("Insert 3 rows with near-future expiration");
+    for pk in 0..3 {
+        session
+            .query_unpaged(
+                format!(
+                    "INSERT INTO {table} (pk, v, expiration) VALUES ({pk}, [{v}, 0.0, 0.0], {expire_at})",
+                    v = pk as f32,
+                ),
+                (),
+            )
+            .await
+            .expect("failed to insert data with TTL");
+    }
+
+    wait_for_index_count(&clients, &index, 5).await;
 
     info!("Verify all 5 rows are returned before expiration");
     let result = wait_for_value(
