@@ -325,6 +325,8 @@ pub(crate) struct Index {
     _meta_watch: WatchHandle,
     // Closed once the handle of the index is dropped.
     handle: watch::Sender<()>,
+    // Refuses writes once the handle of the index is dropped.
+    directory: memory_directory::MemoryDirectory,
     pub(crate) reader: Reader,
     pub(crate) schema: Schema,
 }
@@ -355,9 +357,12 @@ impl Index {
         key: &IndexKey,
         worker: async_channel::Sender<Worker>,
     ) -> anyhow::Result<Self> {
-        let index =
-            tantivy::Index::create(directory, schema.clone(), tantivy::IndexSettings::default())
-                .map_err(|e| anyhow!("tantivy: failed to create index: {e}"))?;
+        let index = tantivy::Index::create(
+            directory.clone(),
+            schema.clone(),
+            tantivy::IndexSettings::default(),
+        )
+        .map_err(|e| anyhow!("tantivy: failed to create index: {e}"))?;
         index.tokenizers().register(tokenizer_name, tokenizer);
         let reader = Reader::new(&index, key, worker)?;
         let wake = Arc::new(Notify::new());
@@ -374,6 +379,7 @@ impl Index {
             wake,
             _meta_watch: meta_watch,
             handle: watch::Sender::new(()),
+            directory,
             reader,
             schema,
         })
@@ -431,6 +437,8 @@ fn commit(index: &Index, key: &IndexKey, writer: &mut Writer) {
         Ok((commit_opstamp, guards)) => index
             .reader
             .drop_guards_when_searchable(commit_opstamp, guards),
+        // A dropped index refuses writes.
+        Err(_) if index.handle.is_closed() => {}
         Err(err) => error!("tantivy: failed to commit for {key}: {err}"),
     }
 }
@@ -477,6 +485,10 @@ enum Mutation {
 
 fn apply(index: &Index, key: &IndexKey, writer: &mut Writer, mutations: Vec<Mutation>) {
     for mutation in mutations {
+        // Nothing can be written to a dropped index.
+        if index.handle.is_closed() {
+            return;
+        }
         match mutation {
             Mutation::Add {
                 primary_id,
@@ -631,6 +643,13 @@ struct IndexHandle {
     index: Arc<Index>,
     mutations: mpsc::Sender<Mutation>,
     _open: watch::Receiver<()>,
+}
+
+impl Drop for IndexHandle {
+    fn drop(&mut self) {
+        // Ends the commits and merges of the index.
+        self.index.directory.close();
+    }
 }
 
 /// The tantivy indexes of one index key, one per index id.
@@ -845,6 +864,8 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use rstest::rstest;
     use tantivy::directory::INDEX_WRITER_LOCK;
     use tantivy::schema::TEXT;
@@ -934,6 +955,24 @@ mod tests {
         commit_until_searchable(&indexes, rx).await;
 
         assert_eq!(indexes.count(&key), 2);
+    }
+
+    #[rstest]
+    #[timeout(Duration::from_secs(10))]
+    #[tokio::test]
+    async fn dropped_index_refuses_writes() {
+        let mut indexes = make_indexes().await;
+        let (tx, rx) = mpsc::channel(1);
+        indexes
+            .add_document(1.into(), "first".into(), AsyncInProgress::fullscan(tx))
+            .await;
+        commit_until_searchable(&indexes, rx).await;
+        let directory = indexes.get(&make_index_key()).unwrap().directory.clone();
+
+        drop(indexes);
+
+        let written = directory.atomic_write(Path::new("file"), b"");
+        assert!(written.is_err());
     }
 
     #[rstest]
