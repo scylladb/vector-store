@@ -8,6 +8,11 @@ use crate::common::*;
 use bytes::BytesMut;
 use e2etest_scylla_proxy_cluster::ScyllaProxyClusterExt;
 use itertools::Itertools;
+use scylla::client::session::Session;
+use scylla::errors::DbError;
+use scylla::errors::ExecutionError;
+use scylla::errors::RequestAttemptError;
+use scylla::errors::WriteType;
 use scylla_proxy::Condition;
 use scylla_proxy::Reaction;
 use scylla_proxy::ResponseOpcode;
@@ -206,6 +211,36 @@ fn now_epoch_secs() -> i64 {
         .as_secs() as i64
 }
 
+/// Runs an LWT statement, retrying while ScyllaDB times out its CAS phase. The first LWT
+/// on a table creates the table's paxos state through group0, and the schema changes of the
+/// other tests of the group, which run concurrently, can hold group0 past the CAS timeout.
+///
+/// The statement must be safe to repeat, because a timed-out attempt may still have applied.
+async fn run_lwt(session: &Session, query: impl Into<String>) {
+    let query = query.into();
+    wait_for(
+        || async {
+            match session.query_unpaged(query.clone(), ()).await {
+                Ok(_) => true,
+                Err(ExecutionError::LastAttemptError(RequestAttemptError::DbError(
+                    DbError::WriteTimeout {
+                        write_type: WriteType::Cas,
+                        ..
+                    },
+                    reason,
+                ))) => {
+                    info!("Retrying LWT after a CAS timeout ({reason}): {query}");
+                    false
+                }
+                Err(err) => panic!("failed to run LWT '{query}': {err}"),
+            }
+        },
+        format!("LWT to be applied: {query}"),
+        DEFAULT_OPERATION_TIMEOUT,
+    )
+    .await;
+}
+
 #[e2etest::test(group = cdc_direct)]
 async fn cdc_delete_visible_immediately(actors: Arc<TestActors>) {
     info!("started");
@@ -269,13 +304,11 @@ async fn cdc_lwt_insert_visible(actors: Arc<TestActors>) {
     assert_eq!(status.count, 0, "Index should start empty");
 
     // LWT insert
-    session
-        .query_unpaged(
-            format!("INSERT INTO {table} (pk, v) VALUES (1, [1.0, 2.0, 3.0]) IF NOT EXISTS"),
-            (),
-        )
-        .await
-        .expect("failed to insert data");
+    run_lwt(
+        &session,
+        format!("INSERT INTO {table} (pk, v) VALUES (1, [1.0, 2.0, 3.0]) IF NOT EXISTS"),
+    )
+    .await;
 
     // Verify ANN query returns the inserted row
     let pk = wait_for_value(
@@ -358,13 +391,11 @@ async fn cdc_lwt_update_visible(actors: Arc<TestActors>) {
     assert_eq!(pk, 2, "Before update: pk=2 should be closest to [10,10,10]");
 
     // LWT update pk=1 vector to [10,10,10] (closer than pk=2)
-    session
-        .query_unpaged(
-            format!("UPDATE {table} SET v = [10.0, 10.0, 10.0] WHERE pk = 1 IF EXISTS"),
-            (),
-        )
-        .await
-        .expect("failed to update data");
+    run_lwt(
+        &session,
+        format!("UPDATE {table} SET v = [10.0, 10.0, 10.0] WHERE pk = 1 IF EXISTS"),
+    )
+    .await;
 
     // Wait for the LWT write to become visible in the index
     let pk = wait_for_value(
@@ -420,10 +451,11 @@ async fn cdc_lwt_delete_visible(actors: Arc<TestActors>) {
     assert_eq!(status.count, 3, "Index should have 3 vectors");
 
     // LWT delete one row
-    session
-        .query_unpaged(format!("DELETE FROM {table} WHERE pk = 2 IF EXISTS"), ())
-        .await
-        .expect("failed to delete data");
+    run_lwt(
+        &session,
+        format!("DELETE FROM {table} WHERE pk = 2 IF EXISTS"),
+    )
+    .await;
 
     // Check that count decreases to 2 within CDC latency
     wait_for(
