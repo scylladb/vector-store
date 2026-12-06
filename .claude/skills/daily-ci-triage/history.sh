@@ -7,10 +7,13 @@
 # usage: history.sh <job-name-regex> [runs]
 #
 #   history.sh 'alternator::'          # every alternator testcase, both arches
-#   history.sh '\(reconnect,' 30       # one testcase, last 30 runs
+#   history.sh '\((vector_search_validator::)?reconnect[,:]' 30  # one testcase, last 30 runs
 #
 # The regex is matched against full job names, e.g.
-# "daily-run-validator-tests (alternator::put_item, ubuntu-24.04-arm) / run-validator-tests".
+# "daily-run-validator-tests (vector_search_validator::alternator::put_item, ubuntu-24.04-arm) / run-validator-tests".
+# Before 2026-12-04 the testcase had no "vector_search_validator::" prefix
+# ("(alternator::put_item, ..."); '\((vector_search_validator::)?<testcase>[,:]' matches both forms
+# and, unlike '[(:]auth[,:]', not alternator::auth when asked for auth.
 #
 # Side effects: read-only `gh run list` / `gh run view` calls; writes nothing.
 #

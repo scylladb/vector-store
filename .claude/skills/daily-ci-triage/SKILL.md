@@ -191,8 +191,22 @@ than a new deterministic failure.
 
 1. **History.** Run `.claude/skills/daily-ci-triage/history.sh '<regex>' <N> > <W>/hist-<group>.txt` and
    read the file.
-   - The regex is matched against the full job name. Use `'\(reconnect,'`
-     for one testcase, or `'alternator::'` for a family.
+   - The regex is matched against the full job name, such as
+     `daily-run-validator-tests (vector_search_validator::reconnect, ubuntu-latest) / run-validator-tests`.
+     Use `'\((vector_search_validator::)?reconnect[,:]'` for one testcase, or `'alternator::'`
+     for a family. Before 2026-12-04 job names had no
+     `vector_search_validator::` prefix, and that pattern matches both
+     forms; `'\(reconnect,'` matches only the old one. Anchor the testcase
+     at the `(` or the prefix: a looser `'[(:]auth[,:]'` also matches
+     `alternator::auth` and mixes the two testcases' results. Some testcases were renamed at the same time
+     (`cdc_direct`/`cdc_proxy` → `cdc`, `alternator::alternator_auth` →
+     `alternator::auth`, `similarity_function` → `similarity_functions`),
+     so a history reaching past that date needs both names, for example
+     `'\((vector_search_validator::)?cdc(_direct|_proxy)?[,:]'`.
+   - A `warn: no job matched` on stderr, or `0/0` in every row, means the
+     regex is wrong, not that the test is green. Check it against the job
+     names of the newest run
+     (`gh api repos/scylladb/vector-store/actions/runs/<id>/jobs?per_page=100 --jq '.jobs[].name'`).
    - N must reach from the newest run back past the **oldest selected
      run**, plus 14 more. Use at least 30 for an intermittent group.
    - Check the first row's date against the newest run from step 1. The
@@ -448,7 +462,8 @@ For each open CI issue:
 1. Find the testcase in the summary. Real summaries come as
    `<testcase>::<test>`, `validator::<testcase>::<test>`,
    `validator: <testcase>::<test>` and `validator test <testcase>::…`.
-   Map it to a history regex: `'\(<testcase>[,:]'`.
+   Map it to a history regex: `'\((vector_search_validator::)?<testcase>[,:]'`, adding the old
+   name when the testcase was renamed (see step 4.1).
 2. Run `DIGESTS=0 .claude/skills/daily-ci-triage/history.sh '<regex from step 1>' 30 > <W>/hist-VECTOR-<n>.txt`
    and read the file.
 3. Report the issue according to its history:
