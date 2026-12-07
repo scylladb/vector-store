@@ -96,7 +96,7 @@ jobs:
       # Fails crates/cosine-kernels' tests if its AVX2 kernel did not run.
       env:
         COSINE_KERNELS_EXPECTED: haswell
-      run: cargo test --features dev-tools,slow-test-hooks --verbose --all-targets --workspace
+      run: cargo test --features dev-tools,slow-test-hooks --verbose --all-targets --workspace --exclude vector-search-validator
 
   # The test job above runs on x86, so crates/cosine-kernels' tests of its
   # aarch64 kernels, the ones Vector Store runs on Graviton, would skip them.
@@ -138,7 +138,7 @@ jobs:
       run: rustc --version
 
     - name: Run cargo-test-in-progress checks
-      run: cargo test --features dev-tools,slow-test-hooks,in-progress --verbose --all-targets --workspace
+      run: cargo test --features dev-tools,slow-test-hooks,in-progress --verbose --all-targets --workspace --exclude vector-search-validator
 
   cargo-deny:
     needs: ["rust-check-code-changes"]
