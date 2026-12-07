@@ -38,6 +38,9 @@ jobs:
     steps:
     - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
+    - name: Remove the preinstalled Rust toolchains
+      run: rustup toolchain list --quiet | xargs --no-run-if-empty rustup toolchain uninstall
+
     - name: Setup rust toolchain
       uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
       with:
@@ -86,6 +89,9 @@ jobs:
     steps:
     - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
+    - name: Remove the preinstalled Rust toolchains
+      run: rustup toolchain list --quiet | xargs --no-run-if-empty rustup toolchain uninstall
+
     - name: Setup rust toolchain
       uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
 
@@ -111,6 +117,9 @@ jobs:
     steps:
     - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
+    - name: Remove the preinstalled Rust toolchains
+      run: rustup toolchain list --quiet | xargs --no-run-if-empty rustup toolchain uninstall
+
     - name: Setup rust toolchain
       uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
 
@@ -130,6 +139,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+    - name: Remove the preinstalled Rust toolchains
+      run: rustup toolchain list --quiet | xargs --no-run-if-empty rustup toolchain uninstall
 
     - name: Setup rust toolchain
       uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
