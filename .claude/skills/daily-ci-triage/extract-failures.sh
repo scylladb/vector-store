@@ -89,10 +89,12 @@ while IFS=$'\t' read -r job_id job_name job_url conclusion; do
     fi
     log_lines=$(wc -l <"$log")
 
-    # "daily-run-validator-tests (alternator::put_item, ubuntu-24.04-arm) / ...",
+    # "daily-run-validator-tests (vector_search_validator::alternator::put_item, ubuntu-24.04-arm) / ...",
+    # the same without the "vector_search_validator::" prefix (before 2026-12-04),
     # the older "daily-validator-tests (fts, ubuntu-latest)", and the PR
     # workflow's "validator-run-validator-tests (fts) / ..." without a runner.
-    testcase=$(sed -nE 's/^[^(]*\(([^,)]+).*/\1/p' <<<"$job_name")
+    # The prefix is dropped so testcases compare equal across the rename.
+    testcase=$(sed -nE 's/^[^(]*\((vector_search_validator::)?([^,)]+).*/\2/p' <<<"$job_name")
     runner=$(sed -nE 's/^[^(]*\([^,)]+, ([^)]+)\).*/\1/p' <<<"$job_name")
 
     # "Scylla version 2026.4.0~dev-0.20260928.173e616dc58c with build-id ..."
