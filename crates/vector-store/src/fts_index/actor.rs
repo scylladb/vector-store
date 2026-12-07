@@ -13,7 +13,8 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
 pub(crate) type FtsSearchR = anyhow::Result<(Vec<PrimaryKey>, Vec<f32>)>;
-pub(crate) type FtsHighlightR = anyhow::Result<Vec<Option<String>>>;
+/// One excerpt per document, in order; the channel closes early if highlighting fails.
+pub(crate) type FtsHighlightR = anyhow::Result<mpsc::Receiver<Option<String>>>;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FtsStats {
@@ -47,7 +48,7 @@ pub(crate) enum FtsIndex {
     Highlight {
         index_key: IndexKey,
         query: String,
-        documents: Vec<String>,
+        documents: mpsc::Receiver<String>,
         tx: oneshot::Sender<FtsHighlightR>,
     },
     Stats {
@@ -74,7 +75,7 @@ pub(crate) trait FtsIndexExt {
         &self,
         index_key: IndexKey,
         query: String,
-        documents: Vec<String>,
+        documents: mpsc::Receiver<String>,
     ) -> FtsHighlightR;
     async fn stats(&self, index_key: IndexKey) -> FtsStatsR;
 }
@@ -130,7 +131,7 @@ impl FtsIndexExt for mpsc::Sender<FtsIndex> {
         &self,
         index_key: IndexKey,
         query: String,
-        documents: Vec<String>,
+        documents: mpsc::Receiver<String>,
     ) -> FtsHighlightR {
         let (tx, rx) = oneshot::channel();
         self.send(FtsIndex::Highlight {

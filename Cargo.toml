@@ -12,6 +12,7 @@ edition = "2024"
 license = "LicenseRef-ScyllaDB-Source-Available-1.1"
 
 [workspace.dependencies]
+actson = "2.1.1"
 anyhow = "1.0.97"
 aws-config = "1.8.14"
 aws-credential-types = "1.2.12"
@@ -60,6 +61,7 @@ jiff = { version = "0.2.38", default-features = false, features = ["std"] }
 linkme = "0.3.36"
 macros = { path = "crates/macros" }
 mimalloc = { version = "0.1.48", features = ["override"] }
+mime = "0.3.17"
 mockall = "0.13.1"
 num-bigint = "0.4"
 rustls = "0.23"

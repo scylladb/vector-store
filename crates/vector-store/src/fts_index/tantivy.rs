@@ -23,7 +23,9 @@ use tantivy::tokenizer::StopWordFilter;
 use tantivy::tokenizer::TextAnalyzer;
 use tantivy::tokenizer::WhitespaceTokenizer;
 use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use tracing::debug;
+use tracing::warn;
 
 use crate::Analyzer;
 use crate::IndexKey;
@@ -222,7 +224,7 @@ const HIGHLIGHT_MAX_NUM_CHARS: usize = 150;
 const HIGHLIGHT_PRE_TAG: &str = "<b>";
 const HIGHLIGHT_POST_TAG: &str = "</b>";
 
-fn handle_highlight(index: &Index, query_str: &str, documents: &[String]) -> FtsHighlightR {
+fn new_snippet_generator(index: &Index, query_str: &str) -> anyhow::Result<SnippetGenerator> {
     let text_field = index.schema.get_field("text").unwrap();
     let searcher = index.reader.searcher();
     let query = make_query(&index.index, text_field, query_str)?;
@@ -232,18 +234,64 @@ fn handle_highlight(index: &Index, query_str: &str, documents: &[String]) -> Fts
     let mut generator = SnippetGenerator::create(&searcher, query.as_ref(), text_field)
         .map_err(|e| anyhow!("fts: failed to create snippet generator: {e}"))?;
     generator.set_max_num_chars(HIGHLIGHT_MAX_NUM_CHARS);
+    Ok(generator)
+}
 
-    Ok(documents
-        .iter()
-        .map(|text| {
-            let mut snippet = generator.snippet(text);
-            if snippet.is_empty() {
-                return None;
-            }
-            snippet.set_snippet_prefix_postfix(HIGHLIGHT_PRE_TAG, HIGHLIGHT_POST_TAG);
-            Some(snippet.to_html())
+fn highlight_text(generator: &SnippetGenerator, text: &str) -> Option<String> {
+    let mut snippet = generator.snippet(text);
+    if snippet.is_empty() {
+        return None;
+    }
+    snippet.set_snippet_prefix_postfix(HIGHLIGHT_PRE_TAG, HIGHLIGHT_POST_TAG);
+    Some(snippet.to_html())
+}
+
+/// Answers the excerpt of each document as it arrives, one at a time.
+async fn highlight_documents(
+    index: Arc<Index>,
+    query: String,
+    mut documents: mpsc::Receiver<String>,
+    tx: oneshot::Sender<FtsHighlightR>,
+    worker: async_channel::Sender<Worker>,
+) {
+    let (generator_tx, generator_rx) = oneshot::channel();
+    worker
+        .spawn_blocking(move || {
+            _ = generator_tx.send(new_snippet_generator(&index, &query));
         })
-        .collect())
+        .await;
+    let generator = match generator_rx.await {
+        Ok(Ok(generator)) => Arc::new(generator),
+        Ok(Err(err)) => {
+            _ = tx.send(Err(err));
+            return;
+        }
+        Err(_) => {
+            warn!("fts: a worker dropped the snippet generator job");
+            return;
+        }
+    };
+
+    let (highlights_tx, highlights) = mpsc::channel(1);
+    if tx.send(Ok(highlights)).is_err() {
+        return;
+    }
+    while let Some(document) = documents.recv().await {
+        let generator = Arc::clone(&generator);
+        let (highlight_tx, highlight_rx) = oneshot::channel();
+        worker
+            .spawn_blocking(move || {
+                _ = highlight_tx.send(highlight_text(&generator, &document));
+            })
+            .await;
+        let Ok(highlight) = highlight_rx.await else {
+            warn!("fts: a worker dropped a highlight job");
+            return;
+        };
+        if highlights_tx.send(highlight).await.is_err() {
+            return;
+        }
+    }
 }
 
 fn handle_stats(index: &Index) -> FtsStatsR {
@@ -342,12 +390,13 @@ pub(crate) fn new(
                                 _ = tx.send(Err(anyhow!("fts: missing index {index_key}")));
                                 continue;
                             };
-                            worker
-                                .spawn_blocking(move || {
-                                    let result = handle_highlight(&index, &query, &documents);
-                                    _ = tx.send(result);
-                                })
-                                .await;
+                            tokio::spawn(highlight_documents(
+                                index,
+                                query,
+                                documents,
+                                tx,
+                                worker.clone(),
+                            ));
                         }
                         FtsIndex::Stats { index_key, tx } => {
                             let Some(index) = indexes.get(&index_key) else {
@@ -704,19 +753,33 @@ mod tests {
         assert_eq!(count, TEST_COMMIT_THRESHOLD);
     }
 
+    async fn try_highlight(
+        sender: &mpsc::Sender<FtsIndex>,
+        query: &str,
+        documents: &[&str],
+    ) -> anyhow::Result<Vec<Option<String>>> {
+        let (documents_tx, documents_rx) = mpsc::channel(documents.len().max(1));
+        for document in documents {
+            documents_tx.send(document.to_string()).await.unwrap();
+        }
+        drop(documents_tx);
+        let mut highlights_rx = sender
+            .highlight(make_index_key(), query.to_string(), documents_rx)
+            .await?;
+        let mut highlights = Vec::new();
+        while let Some(highlight) = highlights_rx.recv().await {
+            highlights.push(highlight);
+        }
+        assert_eq!(highlights.len(), documents.len());
+        Ok(highlights)
+    }
+
     async fn highlight(
         sender: &mpsc::Sender<FtsIndex>,
         query: &str,
         documents: &[&str],
     ) -> Vec<Option<String>> {
-        sender
-            .highlight(
-                make_index_key(),
-                query.into(),
-                documents.iter().map(|doc| doc.to_string()).collect(),
-            )
-            .await
-            .unwrap()
+        try_highlight(sender, query, documents).await.unwrap()
     }
 
     #[tokio::test]
@@ -963,14 +1026,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn highlight_answers_each_document_as_it_arrives() {
+        let table = make_table_with_keys();
+        let sender = make_sender(table);
+        add_doc(&sender, 1, "fox").await;
+        let (documents_tx, documents_rx) = mpsc::channel(1);
+
+        let mut highlights = sender
+            .highlight(make_index_key(), "fox".to_string(), documents_rx)
+            .await
+            .unwrap();
+        documents_tx.send("a fox".to_string()).await.unwrap();
+        assert_eq!(
+            highlights.recv().await.unwrap().as_deref(),
+            Some("a <b>fox</b>")
+        );
+
+        drop(documents_tx);
+
+        assert_eq!(highlights.recv().await, None);
+    }
+
+    #[tokio::test]
     async fn highlight_fails_on_unparsable_query() {
         let table = make_table_with_keys();
         let sender = make_sender(table);
         add_doc(&sender, 1, "fox").await;
 
-        let result = sender
-            .highlight(make_index_key(), "fox AND".into(), vec!["a fox".into()])
-            .await;
+        let result = try_highlight(&sender, "fox AND", &["a fox"]).await;
 
         assert!(result.is_err());
     }
@@ -992,9 +1075,7 @@ mod tests {
         let table = make_table_with_keys();
         let sender = make_sender(table);
 
-        let result = sender
-            .highlight(make_index_key(), "fox".into(), vec!["a fox".into()])
-            .await;
+        let result = try_highlight(&sender, "fox", &["a fox"]).await;
 
         assert!(result.is_err());
     }
