@@ -30,6 +30,7 @@ fn build_put_requests(items: &[Item]) -> Vec<aws_sdk_dynamodb::types::WriteReque
         .collect()
 }
 
+#[allow(clippy::result_large_err)]
 async fn batch_write_items(
     ctx: &TableContext,
     puts: &[Item],

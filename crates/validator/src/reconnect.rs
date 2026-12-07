@@ -135,6 +135,7 @@ impl Fixture {
             .expect("failed to get index status")
     }
 
+    #[allow(clippy::result_large_err)]
     async fn query_sample_vector(&self) -> Result<(), ExecutionError> {
         self.session
             .query_unpaged(

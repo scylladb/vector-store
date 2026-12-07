@@ -1022,6 +1022,7 @@ fn missing_index_response(indexes: &Indexes, key: &IndexKey, route_name: &str) -
     (StatusCode::NOT_FOUND, msg).into_response()
 }
 
+#[allow(clippy::result_large_err)]
 async fn check_index_serving<T>(
     serving_or_progress: Result<T, Progress>,
     node_state: &Sender<NodeState>,

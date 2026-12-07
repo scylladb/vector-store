@@ -98,7 +98,6 @@ utoipa = { version = "6.0.0", features = ["axum_extras"] }
 utoipa-axum = "0.3.0"
 utoipa-swagger-ui = { version = "10.0.1", features = ["axum", "vendored"] }
 uuid = "1.16.0"
-vector-store = { path = "crates/vector-store" }
 secrecy = "0.10.3"
 
 [patch.crates-io]
