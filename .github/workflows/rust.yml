@@ -45,6 +45,7 @@ jobs:
       uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
       with:
         components: clippy
+        cache-save-if: ${{ github.ref == 'refs/heads/master' }}
 
     - name: Print rustc version
       run: rustc --version
@@ -72,6 +73,7 @@ jobs:
       uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
       with:
         components: rustfmt
+        cache-save-if: ${{ github.ref == 'refs/heads/master' }}
 
     - name: Print rustc version
       run: rustc --version
@@ -96,6 +98,8 @@ jobs:
 
     - name: Setup rust toolchain
       uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
+      with:
+        cache-save-if: ${{ github.ref == 'refs/heads/master' }}
 
     - name: Print rustc version
       run: rustc --version
@@ -124,6 +128,8 @@ jobs:
 
     - name: Setup rust toolchain
       uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
+      with:
+        cache-save-if: ${{ github.ref == 'refs/heads/master' }}
 
     - name: Print rustc version and CPU features
       run: |
@@ -149,6 +155,8 @@ jobs:
 
     - name: Setup rust toolchain
       uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
+      with:
+        cache-save-if: ${{ github.ref == 'refs/heads/master' }}
 
     - name: Print rustc version
       run: rustc --version
@@ -165,6 +173,8 @@ jobs:
 
     - name: Setup rust toolchain
       uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
+      with:
+        cache-save-if: ${{ github.ref == 'refs/heads/master' }}
 
     - name: Setup cargo-deny
       uses: taiki-e/install-action@894ed6ded408bba4b650a982305dc5353e661648 # cargo-deny
@@ -184,6 +194,8 @@ jobs:
 
     - name: Setup rust toolchain
       uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
+      with:
+        cache-save-if: ${{ github.ref == 'refs/heads/master' }}
 
     - name: Setup cargo-machete
       uses: taiki-e/install-action@d56616f1be134d33d513c59d577b2c0142b64a83 # cargo-machete
@@ -203,6 +215,8 @@ jobs:
 
     - name: Setup rust toolchain
       uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
+      with:
+        cache-save-if: ${{ github.ref == 'refs/heads/master' }}
 
     - name: Setup cargo-cyclonedx
       uses: taiki-e/install-action@4fb4bfc098655bcd1461f113b03ff34ffb480d16 # cargo-cyclonedx
