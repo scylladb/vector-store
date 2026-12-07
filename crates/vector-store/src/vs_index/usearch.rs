@@ -1327,13 +1327,13 @@ fn f32_to_b1x8(f32_vec: &[f32]) -> Vec<b1x8> {
     let capacity = f32_vec.len().div_ceil(8);
     let mut bytes = Vec::<b1x8>::with_capacity(capacity);
 
-    let mut iter = f32_vec.chunks_exact(8);
+    let (chunks, remainder) = f32_vec.as_chunks::<8>();
     bytes.extend(
-        iter.by_ref()
+        chunks
+            .iter()
             .map(|chunk| chunk_to_byte(chunk.iter().copied())),
     );
 
-    let remainder = iter.remainder();
     if !remainder.is_empty() {
         bytes.push(chunk_to_byte(remainder.iter().copied()));
     }

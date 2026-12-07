@@ -91,9 +91,9 @@ pub(crate) fn parse_alternator_vector(bytes: &[u8]) -> anyhow::Result<Vec<f32>> 
 
 /// Parses the optimized Alternator vector encoding: sequential 32-bit big-endian floats.
 fn parse_alternator_vector_binary(bytes: &[u8]) -> anyhow::Result<Vec<f32>> {
-    let chunks = bytes.chunks_exact(4);
+    let (chunks, remainder) = bytes.as_chunks::<4>();
 
-    if !chunks.remainder().is_empty() {
+    if !remainder.is_empty() {
         bail!(
             "invalid Alternator vector encoding: byte length {} is not a multiple of 4",
             bytes.len()
@@ -101,10 +101,8 @@ fn parse_alternator_vector_binary(bytes: &[u8]) -> anyhow::Result<Vec<f32>> {
     }
 
     Ok(chunks
-        .map(|chunk| {
-            let arr: [u8; 4] = chunk.try_into().expect("chunks_exact guarantees 4 bytes");
-            f32::from_be_bytes(arr)
-        })
+        .iter()
+        .map(|chunk| f32::from_be_bytes(*chunk))
         .collect())
 }
 

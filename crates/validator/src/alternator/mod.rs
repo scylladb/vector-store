@@ -518,6 +518,7 @@ fn json_value_to_key_string(v: &serde_json::Value) -> String {
 
 /// Creates an Alternator table with the given key schema and optional vector
 /// indexes. Pass `&[]` for `vector_indexes` to create a plain table.
+#[allow(clippy::result_large_err)]
 async fn create_table(
     client: &Client,
     table_name: &str,
