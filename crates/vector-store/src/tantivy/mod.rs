@@ -105,9 +105,10 @@ struct Writer {
 
 impl Writer {
     fn new(index: &tantivy::Index, threads: usize) -> anyhow::Result<Self> {
+        let merge_threads = if threads >= 4 { 2 } else { 1 };
         let options = IndexWriterOptions::builder()
             .num_worker_threads(threads)
-            .num_merge_threads(1)
+            .num_merge_threads(merge_threads)
             .build();
         let writer = index
             .writer_with_options(options)
