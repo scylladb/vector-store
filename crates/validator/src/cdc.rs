@@ -550,10 +550,16 @@ async fn recreating_index_terminates_old_cdc_actors(fixture: Arc<FixtureDirect>)
 /// Test that rows inserted with CQL per-row TTL are not returned by ANN
 /// queries after they expire, and that the index count decrements accordingly.
 ///
-/// 1. Create a table with a TTL column and insert rows — some already expired,
-///    some that will never expire.
-/// 2. Create an index and verify all rows are queryable via ANN.
-/// 3. Wait for the expiration service to delete expired rows (via CDC).
+/// The expiring rows go through the index's full scan. To keep the test free of
+/// a time window, they are inserted with an expiration in the past while per-row
+/// TTL is still disabled, so nothing can delete them before the index serves
+/// them. Per-row TTL is enabled only afterwards.
+///
+/// 1. Create a table with an expiration column but without per-row TTL, insert
+///    3 rows whose expiration has already passed and 2 rows that never expire.
+/// 2. Create an index and verify all 5 rows are indexed and queryable via ANN.
+/// 3. Enable per-row TTL on the expiration column, so the expiration service
+///    deletes the 3 expired rows (via CDC).
 /// 4. Verify the index count drops and ANN queries return only non-TTL rows.
 #[e2etest::test(group = cdc_direct)]
 async fn cql_per_row_ttl_expires_from_index(actors: Arc<TestActors>) {
@@ -564,16 +570,16 @@ async fn cql_per_row_ttl_expires_from_index(actors: Arc<TestActors>) {
     let keyspace = create_keyspace(&session).await;
     let table = create_table(
         &session,
-        "pk INT PRIMARY KEY, v VECTOR<FLOAT, 3>, expiration BIGINT TTL",
+        "pk INT PRIMARY KEY, v VECTOR<FLOAT, 3>, expiration BIGINT",
         None,
     )
     .await;
 
-    // Expire TTL_LIFETIME seconds from now — enough time to build the index and
-    // observe all 5 rows before the expiration service deletes them.
-    let expire_at = now_epoch_secs() + TTL_LIFETIME;
+    // Per-row TTL is not enabled yet, so the rows stay until it is, although their
+    // expiration has already passed.
+    let expire_at = now_epoch_secs() - TTL_LIFETIME;
 
-    info!("Insert 3 rows with near-future expiration and 2 rows without expiration");
+    info!("Insert 3 rows with past expiration and 2 rows without expiration");
     for pk in 0..3 {
         session
             .query_unpaged(
@@ -624,6 +630,9 @@ async fn cql_per_row_ttl_expires_from_index(actors: Arc<TestActors>) {
     )
     .await;
     assert_eq!(result.rows_num(), 5, "Expected 5 rows before expiration");
+
+    info!("Enable per-row TTL, so the expiration service deletes the expired rows");
+    apply_schema_change(&session, format!("ALTER TABLE {table} TTL expiration")).await;
 
     info!("Wait for index count to drop after expiration service runs");
     for client in &clients {
