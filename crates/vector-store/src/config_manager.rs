@@ -16,12 +16,145 @@ use secrecy::ExposeSecret;
 use std::net::SocketAddr;
 use std::net::ToSocketAddrs;
 use std::num::NonZeroUsize;
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
 const DEFAULT_TLS_FILE_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 const TLS_FILE_CHECK_INTERVAL_ENV: &str = "VECTOR_STORE_TLS_FILE_CHECK_INTERVAL";
+
+/// Which value wins when the `.env` file sets a variable that is already set in the process
+/// environment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DotenvPrecedence {
+    /// The process environment wins: the `.env` file only fills in unset variables. Used at
+    /// startup.
+    ProcessEnvironment,
+    /// The `.env` file wins over the process environment. Used on a SIGHUP reload, so that
+    /// edits to the file take effect.
+    DotenvFile,
+}
+
+/// What loading the `.env` file came to. It is a value, not a log line written right away, because
+/// at startup the file is loaded before logging is set up: the file can configure logging itself.
+#[must_use = "the outcome of loading the .env file should be logged"]
+#[derive(Debug)]
+pub struct DotenvLoad(DotenvOutcome);
+
+#[derive(Debug)]
+enum DotenvOutcome {
+    NoWorkingDirectory(std::io::Error),
+    NotFound {
+        dir: PathBuf,
+    },
+    SearchFailed {
+        path: PathBuf,
+        error: std::io::Error,
+    },
+    Found {
+        path: PathBuf,
+        precedence: DotenvPrecedence,
+        result: dotenvy::Result<()>,
+    },
+}
+
+/// Loads the `.env` file from the working directory or the nearest of its parents. Logs nothing:
+/// call [`DotenvLoad::log`] on the result once logging is set up.
+pub fn load_dotenv(precedence: DotenvPrecedence) -> DotenvLoad {
+    match std::env::current_dir() {
+        Ok(dir) => load_dotenv_from(&dir, precedence),
+        Err(error) => DotenvLoad(DotenvOutcome::NoWorkingDirectory(error)),
+    }
+}
+
+fn load_dotenv_from(dir: &Path, precedence: DotenvPrecedence) -> DotenvLoad {
+    let path = match find_dotenv_file(dir) {
+        Ok(Some(path)) => path,
+        Ok(None) => {
+            return DotenvLoad(DotenvOutcome::NotFound {
+                dir: dir.to_path_buf(),
+            });
+        }
+        Err((path, error)) => return DotenvLoad(DotenvOutcome::SearchFailed { path, error }),
+    };
+    let result = match precedence {
+        DotenvPrecedence::ProcessEnvironment => dotenvy::from_path(&path),
+        DotenvPrecedence::DotenvFile => dotenvy::from_path_override(&path),
+    };
+    DotenvLoad(DotenvOutcome::Found {
+        path,
+        precedence,
+        result,
+    })
+}
+
+/// Finds the `.env` file the way dotenvy does: in `dir` or the nearest of its parents, skipping
+/// entries that are not files. The file is resolved here, not by dotenvy, because dotenvy does
+/// not return its path when loading it fails part way, after some variables were already set.
+/// An error comes with the path that could not be read.
+fn find_dotenv_file(dir: &Path) -> Result<Option<PathBuf>, (PathBuf, std::io::Error)> {
+    for dir in dir.ancestors() {
+        let candidate = dir.join(".env");
+        match std::fs::metadata(&candidate) {
+            Ok(metadata) if metadata.is_file() => return Ok(Some(candidate)),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err((candidate, err)),
+        }
+    }
+    Ok(None)
+}
+
+impl DotenvLoad {
+    /// Logs which `.env` file was loaded, or why none was.
+    ///
+    /// Variables loaded from the `.env` file are set after exec, so they do not show up in
+    /// `/proc/<pid>/environ`; this log is the only record of where the configuration came from.
+    pub fn log(&self) {
+        match &self.0 {
+            DotenvOutcome::NoWorkingDirectory(error) => tracing::warn!(
+                "Failed to look for a .env file, cannot read the working directory: {error}"
+            ),
+            DotenvOutcome::NotFound { dir } => {
+                tracing::info!("No .env file found in {dir:?} or its parent directories")
+            }
+            DotenvOutcome::SearchFailed { path, error } => {
+                tracing::warn!("Failed to look for a .env file, cannot read {path:?}: {error}")
+            }
+            DotenvOutcome::Found {
+                path,
+                precedence,
+                result: Ok(()),
+            } => match precedence {
+                DotenvPrecedence::ProcessEnvironment => tracing::info!(
+                    "Loaded .env file {path:?}; variables already set in the process environment \
+                     take precedence over it"
+                ),
+                // Loading the file only sets variables, it never unsets one.
+                DotenvPrecedence::DotenvFile => tracing::info!(
+                    "Loaded .env file {path:?}; the variables it sets override the process \
+                     environment, and a variable removed from the file keeps its previous value"
+                ),
+            },
+            // The error's own message quotes the offending line, which may hold a secret.
+            DotenvOutcome::Found {
+                path,
+                result: Err(dotenvy::Error::LineParse(_, index)),
+                ..
+            } => tracing::warn!(
+                "Failed to parse .env file {path:?} at byte offset {index} of a line; variables \
+                 set before that line were loaded"
+            ),
+            DotenvOutcome::Found {
+                path,
+                result: Err(error),
+                ..
+            } => tracing::warn!("Failed to load .env file {path:?}: {error}"),
+        }
+    }
+}
 
 fn tls_file_check_interval(env: &impl Fn(&str) -> anyhow::Result<String>) -> Duration {
     match env(TLS_FILE_CHECK_INTERVAL_ENV) {
@@ -174,6 +307,11 @@ impl ConfigManager {
         // Check for restart-required changes
         self.check_restart_required_changes(&old_config, &new_config);
 
+        log_credentials_changes(
+            old_config.credentials.as_ref(),
+            new_config.credentials.as_ref(),
+        );
+
         self.send_config(new_config).await;
 
         Ok(())
@@ -271,16 +409,17 @@ impl ConfigManager {
                     tracing::info!("Received SIGHUP signal, reloading configuration...");
 
                     // Re-read the .env file to pick up any changes
-                    if let Err(e) = dotenvy::from_filename_override(".env") {
-                        tracing::debug!("No .env file found or error reading it: {}", e);
-                    }
+                    load_dotenv(DotenvPrecedence::DotenvFile).log();
 
                     match self.reload_config(&env).await {
                         Ok(()) => {
                             tracing::info!("Configuration reloaded successfully");
                         }
                         Err(e) => {
-                            tracing::error!("Failed to reload configuration: {}", e);
+                            tracing::error!(
+                                "Failed to reload configuration, the previous configuration \
+                                 and ScyllaDB credentials stay in effect: {e:#}"
+                            );
                         }
                     }
                     let updated_config = self.config_tx.borrow().as_ref().clone();
@@ -312,64 +451,158 @@ where
     const USERNAME_ENV: &str = "VECTOR_STORE_SCYLLADB_USERNAME";
     const PASS_FILE_ENV: &str = "VECTOR_STORE_SCYLLADB_PASSWORD_FILE";
     const CERT_FILE_ENV: &str = "VECTOR_STORE_SCYLLADB_CERTIFICATE_FILE";
-    // Check for certificate file
-    let certificate_path = match env(CERT_FILE_ENV) {
-        Ok(val) => {
-            tracing::debug!("{} = {:?}", CERT_FILE_ENV, val);
-            Some(std::path::PathBuf::from(val))
-        }
-        Err(_) => None,
-    };
-
-    // Check for username/password authentication
-    let username = match env(USERNAME_ENV) {
-        Ok(val) => {
-            tracing::debug!("{} = {}", USERNAME_ENV, val);
-            Some(val)
-        }
-        Err(_) => None,
-    };
+    let certificate_path = env(CERT_FILE_ENV).ok().map(PathBuf::from);
+    let username = env(USERNAME_ENV).ok();
 
     // If neither certificate nor username is provided, return None
     if certificate_path.is_none() && username.is_none() {
-        tracing::debug!(
-            "No credentials or certificate configured, connecting without authentication"
+        tracing::info!(
+            "No ScyllaDB credentials or certificate configured, connecting without authentication"
         );
         return Ok(None);
     }
 
-    // Handle username/password if username is provided
-    let (username, password) = if let Some(username) = username {
-        if username.is_empty() {
+    // The password file is only used together with a username.
+    let password_file = match &username {
+        Some(_) => env(PASS_FILE_ENV).ok().map(PathBuf::from),
+        None => None,
+    };
+
+    // Logged before the settings are checked and the password file is read, so that a rejected
+    // configuration or a failed read still shows what was configured.
+    log_credentials(
+        username.as_deref(),
+        password_file.as_deref(),
+        certificate_path.as_deref(),
+    );
+
+    let password = match (&username, password_file) {
+        (Some(username), _) if username.is_empty() => {
             bail!("credentials: {USERNAME_ENV} must not be empty");
         }
-
-        let Ok(password_file) = env(PASS_FILE_ENV) else {
-            bail!("credentials: {PASS_FILE_ENV} env required when {USERNAME_ENV} is set");
-        };
-
-        let password = secrecy::SecretString::new(
-            tokio::fs::read_to_string(&password_file)
-                .await
-                .map_err(|e| anyhow!("credentials: failed to read password file: {e}"))?
-                .into(),
-        );
-
-        (
-            Some(username),
-            Some(secrecy::SecretString::new(
-                password.expose_secret().trim().into(),
-            )),
-        )
-    } else {
-        tracing::info!("No username/password configured, using certificate-only authentication");
-        (None, None)
+        (Some(_), None) => {
+            bail!("credentials: {PASS_FILE_ENV} env required when {USERNAME_ENV} is set")
+        }
+        (Some(_), Some(password_file)) => Some(read_password(&password_file).await?),
+        (None, _) => None,
     };
     Ok(Some(Credentials {
         username,
         password,
         certificate_path,
     }))
+}
+
+/// Logs the configured ScyllaDB credentials. The username is masked, also where a file path
+/// contains it, for example a password file named after the user. The password itself, or
+/// anything derived from it, must never be logged.
+fn log_credentials(
+    username: Option<&str>,
+    password_file: Option<&Path>,
+    certificate_path: Option<&Path>,
+) {
+    let masked_path =
+        |path: Option<&Path>| path.map(|path| mask_username_in(&path.to_string_lossy(), username));
+    tracing::info!(
+        "ScyllaDB credentials: username {}, password file {}, certificate file {}",
+        debug_or_none(username.map(mask_username).as_ref()),
+        debug_or_none(masked_path(password_file).as_ref()),
+        debug_or_none(masked_path(certificate_path).as_ref()),
+    );
+}
+
+async fn read_password(password_file: &Path) -> anyhow::Result<secrecy::SecretString> {
+    let password = secrecy::SecretString::new(
+        tokio::fs::read_to_string(password_file)
+            .await
+            .map_err(|e| anyhow!("credentials: failed to read password file: {e}"))?
+            .into(),
+    );
+    Ok(secrecy::SecretString::new(
+        password.expose_secret().trim().into(),
+    ))
+}
+
+fn debug_or_none(value: Option<&impl std::fmt::Debug>) -> String {
+    value.map_or_else(|| "none".to_string(), |value| format!("{value:?}"))
+}
+
+/// How many leading characters of the ScyllaDB username are written to the logs.
+const VISIBLE_USERNAME_CHARS: usize = 2;
+
+/// Masks a ScyllaDB username for log messages: keeps its first characters and replaces each of
+/// the others with `*`. That is enough to tell which user is configured, without writing the
+/// full name to the logs. A name no longer than the visible part is not masked.
+pub(crate) fn mask_username(username: &str) -> String {
+    username
+        .chars()
+        .enumerate()
+        .map(|(index, character)| {
+            if index < VISIBLE_USERNAME_CHARS {
+                character
+            } else {
+                '*'
+            }
+        })
+        .collect()
+}
+
+/// Masks the ScyllaDB username wherever it occurs in `text`, a file path or the text of an error
+/// that may contain it. The match is a plain substring, so the same letters in another word are
+/// masked too.
+pub(crate) fn mask_username_in(text: &str, username: Option<&str>) -> String {
+    match username.map(|username| (username, mask_username(username))) {
+        // A name that masking leaves as it is, the empty one included, has nothing to replace.
+        Some((username, masked)) if masked != username => {
+            // An error may quote a path with `{:?}`, which escapes some characters of the name.
+            let escaped = |name: &str| {
+                let quoted = format!("{name:?}");
+                quoted[1..quoted.len() - 1].to_string()
+            };
+            text.replace(username, &masked)
+                .replace(&escaped(username), &escaped(&masked))
+        }
+        _ => text.to_string(),
+    }
+}
+
+/// Names the parts of the ScyllaDB credentials that differ between `old` and `new`; empty when
+/// they are the same. No credentials compare equal to credentials with every part unset. The
+/// certificate file is compared by its path, the password by its value.
+pub(crate) fn credentials_changes(
+    old: Option<&Credentials>,
+    new: Option<&Credentials>,
+) -> Vec<&'static str> {
+    fn parts(creds: Option<&Credentials>) -> (Option<&str>, Option<&str>, Option<&Path>) {
+        (
+            creds.and_then(|c| c.username.as_deref()),
+            creds
+                .and_then(|c| c.password.as_ref())
+                .map(|password| password.expose_secret()),
+            creds.and_then(|c| c.certificate_path.as_deref()),
+        )
+    }
+    let (old_username, old_password, old_certificate) = parts(old);
+    let (new_username, new_password, new_certificate) = parts(new);
+    [
+        ("username", old_username != new_username),
+        ("password", old_password != new_password),
+        ("certificate file path", old_certificate != new_certificate),
+    ]
+    .into_iter()
+    .filter_map(|(part, changed)| changed.then_some(part))
+    .collect()
+}
+
+fn log_credentials_changes(old: Option<&Credentials>, new: Option<&Credentials>) {
+    let changes = credentials_changes(old, new);
+    if changes.is_empty() {
+        tracing::info!(
+            "ScyllaDB credentials unchanged: same username, password and certificate file path"
+        );
+    } else {
+        tracing::info!("ScyllaDB credentials changed: {}", changes.join(", "));
+    }
 }
 
 pub async fn load_config(env: impl Fn(&str) -> anyhow::Result<String>) -> anyhow::Result<Config> {
@@ -611,6 +844,191 @@ mod tests {
         file.path().to_str().unwrap().into()
     }
 
+    fn found(precedence: DotenvPrecedence, result: dotenvy::Result<()>) -> DotenvLoad {
+        DotenvLoad(DotenvOutcome::Found {
+            path: "/opt/vector-store/.env".into(),
+            precedence,
+            result,
+        })
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn dotenv_logs_loaded_file_at_startup() {
+        found(DotenvPrecedence::ProcessEnvironment, Ok(())).log();
+
+        assert!(logs_contain(
+            "Loaded .env file \"/opt/vector-store/.env\"; variables already set in the process \
+             environment take precedence over it"
+        ));
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn dotenv_logs_loaded_file_on_reload() {
+        found(DotenvPrecedence::DotenvFile, Ok(())).log();
+
+        assert!(logs_contain(
+            "Loaded .env file \"/opt/vector-store/.env\"; the variables it sets override the \
+             process environment, and a variable removed from the file keeps its previous value"
+        ));
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn dotenv_parse_error_names_the_file_but_not_the_line() {
+        let line = "VECTOR_STORE_SECRET='leaked-secret".to_string();
+
+        found(
+            DotenvPrecedence::DotenvFile,
+            Err(dotenvy::Error::LineParse(line, 20)),
+        )
+        .log();
+
+        assert!(logs_contain(
+            "Failed to parse .env file \"/opt/vector-store/.env\" at byte offset 20 of a line"
+        ));
+        assert!(!logs_contain("leaked-secret"));
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn dotenv_logs_other_errors_with_the_file() {
+        let denied = dotenvy::Error::Io(std::io::ErrorKind::PermissionDenied.into());
+
+        found(DotenvPrecedence::ProcessEnvironment, Err(denied)).log();
+
+        assert!(logs_contain(
+            "Failed to load .env file \"/opt/vector-store/.env\": permission denied"
+        ));
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn dotenv_logs_the_directory_searched_when_no_file_is_found() {
+        DotenvLoad(DotenvOutcome::NotFound {
+            dir: "/opt/vector-store".into(),
+        })
+        .log();
+
+        assert!(logs_contain(
+            "No .env file found in \"/opt/vector-store\" or its parent directories"
+        ));
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn dotenv_logs_the_path_that_could_not_be_read() {
+        DotenvLoad(DotenvOutcome::SearchFailed {
+            path: "/opt/.env".into(),
+            error: std::io::ErrorKind::PermissionDenied.into(),
+        })
+        .log();
+
+        assert!(logs_contain(
+            "Failed to look for a .env file, cannot read \"/opt/.env\": permission denied"
+        ));
+    }
+
+    /// Writes a `.env` file that sets `variable` to `value`, in a new directory.
+    fn dotenv_dir(variable: &str, value: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), format!("{variable}={value}\n")).unwrap();
+        dir
+    }
+
+    fn loaded(load: DotenvLoad) -> bool {
+        matches!(load.0, DotenvOutcome::Found { result: Ok(()), .. })
+    }
+
+    #[test]
+    fn load_dotenv_keeps_a_variable_that_is_already_set_at_startup() {
+        // Tests share the process environment, so this variable belongs to this test alone.
+        const VARIABLE: &str = "VECTOR_STORE_TEST_DOTENV_AT_STARTUP";
+        let first = dotenv_dir(VARIABLE, "first");
+        let second = dotenv_dir(VARIABLE, "second");
+        assert!(loaded(load_dotenv_from(
+            first.path(),
+            DotenvPrecedence::ProcessEnvironment
+        )));
+
+        let load = load_dotenv_from(second.path(), DotenvPrecedence::ProcessEnvironment);
+
+        assert!(loaded(load));
+        assert_eq!(std::env::var(VARIABLE).unwrap(), "first");
+    }
+
+    #[test]
+    fn load_dotenv_overrides_a_variable_that_is_already_set_on_reload() {
+        // Tests share the process environment, so this variable belongs to this test alone.
+        const VARIABLE: &str = "VECTOR_STORE_TEST_DOTENV_ON_RELOAD";
+        let first = dotenv_dir(VARIABLE, "first");
+        let second = dotenv_dir(VARIABLE, "second");
+        assert!(loaded(load_dotenv_from(
+            first.path(),
+            DotenvPrecedence::ProcessEnvironment
+        )));
+
+        let load = load_dotenv_from(second.path(), DotenvPrecedence::DotenvFile);
+
+        assert!(loaded(load));
+        assert_eq!(std::env::var(VARIABLE).unwrap(), "second");
+    }
+
+    #[test]
+    fn load_dotenv_reports_the_file_it_failed_to_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".env");
+        std::fs::write(&path, "not a variable assignment\n").unwrap();
+
+        let load = load_dotenv_from(dir.path(), DotenvPrecedence::DotenvFile);
+
+        assert!(matches!(
+            load.0,
+            DotenvOutcome::Found {
+                path: found,
+                result: Err(dotenvy::Error::LineParse(..)),
+                ..
+            } if found == path
+        ));
+    }
+
+    #[test]
+    fn find_dotenv_file_takes_the_nearest_file_in_a_parent_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("parent");
+        let cwd = parent.join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(root.path().join(".env"), "").unwrap();
+        std::fs::write(parent.join(".env"), "").unwrap();
+
+        assert_eq!(find_dotenv_file(&cwd).unwrap(), Some(parent.join(".env")));
+    }
+
+    #[test]
+    fn find_dotenv_file_skips_a_directory_named_dotenv() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir_all(cwd.join(".env")).unwrap();
+        std::fs::write(root.path().join(".env"), "").unwrap();
+
+        assert_eq!(
+            find_dotenv_file(&cwd).unwrap(),
+            Some(root.path().join(".env"))
+        );
+    }
+
+    #[test]
+    fn find_dotenv_file_names_the_path_it_could_not_read() {
+        let root = tempfile::tempdir().unwrap();
+        let not_a_directory = root.path().join("file");
+        std::fs::write(&not_a_directory, "").unwrap();
+
+        let (path, _error) = find_dotenv_file(&not_a_directory).unwrap_err();
+
+        assert_eq!(path, not_a_directory.join(".env"));
+    }
+
     #[tokio::test]
     async fn credentials_none_when_no_username() {
         let env = mock_env(HashMap::new());
@@ -738,6 +1156,293 @@ mod tests {
             creds.certificate_path,
             Some(std::path::PathBuf::from("/path/to/cert.pem"))
         );
+    }
+
+    const SENTINEL_PASSWORD: &str = "s3ntinel-pa55word";
+
+    fn creds(
+        username: Option<&str>,
+        password: Option<&str>,
+        certificate: Option<&str>,
+    ) -> Credentials {
+        Credentials {
+            username: username.map(String::from),
+            password: password.map(|password| secrecy::SecretString::new(password.into())),
+            certificate_path: certificate.map(PathBuf::from),
+        }
+    }
+
+    #[test]
+    fn mask_username_keeps_the_first_two_characters() {
+        assert_eq!(mask_username("vector_store"), "ve**********");
+        assert_eq!(mask_username("abc"), "ab*");
+    }
+
+    #[test]
+    fn mask_username_leaves_short_names_unmasked() {
+        assert_eq!(mask_username("ab"), "ab");
+        assert_eq!(mask_username("a"), "a");
+        assert_eq!(mask_username(""), "");
+    }
+
+    #[test]
+    fn mask_username_counts_characters_not_bytes() {
+        assert_eq!(mask_username("żółw"), "żó**");
+    }
+
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn credentials_logs_masked_username_and_password_file_but_not_password() {
+        let file = pass_file(SENTINEL_PASSWORD);
+        let env = mock_env(HashMap::from([
+            ("VECTOR_STORE_SCYLLADB_USERNAME", USERNAME.into()),
+            ("VECTOR_STORE_SCYLLADB_PASSWORD_FILE", path(&file)),
+        ]));
+
+        credentials(&env).await.unwrap();
+
+        assert!(logs_contain(&format!(
+            "ScyllaDB credentials: username \"te*******\", password file {:?}, \
+             certificate file none",
+            file.path()
+        )));
+        assert!(!logs_contain(USERNAME));
+        assert!(!logs_contain(SENTINEL_PASSWORD));
+    }
+
+    #[test]
+    fn mask_username_in_masks_every_occurrence() {
+        assert_eq!(
+            mask_username_in("admin is not permitted to log in as admin", Some("admin")),
+            "ad*** is not permitted to log in as ad***"
+        );
+    }
+
+    #[test]
+    fn mask_username_in_masks_a_name_escaped_by_debug_formatting() {
+        let error = |file: &str| {
+            format!(
+                "Failed to read certificate file at {:?}",
+                Path::new("/certs").join(file)
+            )
+        };
+
+        assert_eq!(
+            mask_username_in(&error("vs\"user.pem"), Some("vs\"user")),
+            "Failed to read certificate file at \"/certs/vs*****.pem\""
+        );
+        // An escaped character that stays visible stays escaped.
+        assert_eq!(
+            mask_username_in(&error("v\"suser.pem"), Some("v\"suser")),
+            "Failed to read certificate file at \"/certs/v\\\"*****.pem\""
+        );
+    }
+
+    #[test]
+    fn mask_username_in_leaves_text_unchanged_when_there_is_nothing_to_mask() {
+        assert_eq!(
+            mask_username_in("connection refused", None),
+            "connection refused"
+        );
+        assert_eq!(
+            mask_username_in("connection refused", Some("")),
+            "connection refused"
+        );
+        assert_eq!(
+            mask_username_in("connection refused", Some("on")),
+            "connection refused"
+        );
+    }
+
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn credentials_logs_masked_username_in_file_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let password_file = dir.path().join(format!("{USERNAME}.password"));
+        std::fs::write(&password_file, SENTINEL_PASSWORD).unwrap();
+        let env = mock_env(HashMap::from([
+            ("VECTOR_STORE_SCYLLADB_USERNAME", USERNAME.into()),
+            (
+                "VECTOR_STORE_SCYLLADB_PASSWORD_FILE",
+                password_file.to_str().unwrap().into(),
+            ),
+            (
+                "VECTOR_STORE_SCYLLADB_CERTIFICATE_FILE",
+                format!("/certs/{USERNAME}/ca.pem"),
+            ),
+        ]));
+
+        credentials(&env).await.unwrap();
+
+        assert!(logs_contain(&format!(
+            "password file {:?}, certificate file \"/certs/te*******/ca.pem\"",
+            dir.path().join("te*******.password")
+        )));
+        assert!(!logs_contain(USERNAME));
+    }
+
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn credentials_logs_empty_username_before_rejecting_it() {
+        let file = pass_file(PASSWORD);
+        let env = mock_env(HashMap::from([
+            ("VECTOR_STORE_SCYLLADB_USERNAME", "".into()),
+            ("VECTOR_STORE_SCYLLADB_PASSWORD_FILE", path(&file)),
+        ]));
+
+        let result = credentials(&env).await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "credentials: VECTOR_STORE_SCYLLADB_USERNAME must not be empty"
+        );
+        assert!(logs_contain(&format!(
+            "ScyllaDB credentials: username \"\", password file {:?}, certificate file none",
+            file.path()
+        )));
+    }
+
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn credentials_logs_username_when_password_file_is_not_configured() {
+        let env = mock_env(HashMap::from([(
+            "VECTOR_STORE_SCYLLADB_USERNAME",
+            USERNAME.into(),
+        )]));
+
+        let result = credentials(&env).await;
+
+        assert!(result.is_err());
+        assert!(logs_contain(
+            "ScyllaDB credentials: username \"te*******\", password file none, \
+             certificate file none"
+        ));
+    }
+
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn credentials_logs_password_file_when_reading_it_fails() {
+        let env = mock_env(HashMap::from([
+            ("VECTOR_STORE_SCYLLADB_USERNAME", USERNAME.into()),
+            (
+                "VECTOR_STORE_SCYLLADB_PASSWORD_FILE",
+                "/no/such/file/exists".into(),
+            ),
+        ]));
+
+        let result = credentials(&env).await;
+
+        assert!(result.is_err());
+        assert!(logs_contain(
+            "password file \"/no/such/file/exists\", certificate file none"
+        ));
+    }
+
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn credentials_logs_certificate_only() {
+        let env = mock_env(HashMap::from([(
+            "VECTOR_STORE_SCYLLADB_CERTIFICATE_FILE",
+            "/path/to/cert.pem".into(),
+        )]));
+
+        credentials(&env).await.unwrap();
+
+        assert!(logs_contain(
+            "ScyllaDB credentials: username none, password file none, \
+             certificate file \"/path/to/cert.pem\""
+        ));
+    }
+
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn credentials_logs_when_none_configured() {
+        credentials(&mock_env(HashMap::new())).await.unwrap();
+
+        assert!(logs_contain(
+            "No ScyllaDB credentials or certificate configured, connecting without authentication"
+        ));
+    }
+
+    #[test]
+    fn credentials_changes_empty_when_same() {
+        let old = creds(Some(USERNAME), Some(PASSWORD), Some("/path/to/cert.pem"));
+        let new = creds(Some(USERNAME), Some(PASSWORD), Some("/path/to/cert.pem"));
+
+        assert!(credentials_changes(Some(&old), Some(&new)).is_empty());
+        assert!(credentials_changes(None, None).is_empty());
+    }
+
+    #[test]
+    fn credentials_changes_names_changed_parts() {
+        let old = creds(Some(USERNAME), Some(PASSWORD), None);
+        let new = creds(Some(USERNAME), Some("new_pass"), Some("/path/to/cert.pem"));
+
+        assert_eq!(
+            credentials_changes(Some(&old), Some(&new)),
+            vec!["password", "certificate file path"]
+        );
+    }
+
+    #[test]
+    fn credentials_changes_when_authentication_added_or_removed() {
+        let creds = creds(Some(USERNAME), Some(PASSWORD), None);
+
+        assert_eq!(
+            credentials_changes(None, Some(&creds)),
+            vec!["username", "password"]
+        );
+        assert_eq!(
+            credentials_changes(Some(&creds), None),
+            vec!["username", "password"]
+        );
+    }
+
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn reload_logs_unchanged_credentials() {
+        let file = pass_file(SENTINEL_PASSWORD);
+        let vars = HashMap::from([
+            ("VECTOR_STORE_SCYLLADB_USERNAME", USERNAME.into()),
+            ("VECTOR_STORE_SCYLLADB_PASSWORD_FILE", path(&file)),
+        ]);
+        let config = load_config(mock_env(vars.clone())).await.unwrap();
+        let (config_manager, _receivers) = ConfigManager::new(config).await.unwrap();
+
+        config_manager.reload_config(mock_env(vars)).await.unwrap();
+
+        assert!(logs_contain(
+            "ScyllaDB credentials unchanged: same username, password and certificate file path"
+        ));
+        assert!(!logs_contain(SENTINEL_PASSWORD));
+    }
+
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn reload_logs_changed_password_without_logging_it() {
+        const OLD_PASSWORD: &str = "old-pa55word";
+        let old_file = pass_file(OLD_PASSWORD);
+        let new_file = pass_file(SENTINEL_PASSWORD);
+        let old_env = mock_env(HashMap::from([
+            ("VECTOR_STORE_SCYLLADB_USERNAME", USERNAME.into()),
+            ("VECTOR_STORE_SCYLLADB_PASSWORD_FILE", path(&old_file)),
+        ]));
+        let new_env = mock_env(HashMap::from([
+            ("VECTOR_STORE_SCYLLADB_USERNAME", USERNAME.into()),
+            ("VECTOR_STORE_SCYLLADB_PASSWORD_FILE", path(&new_file)),
+        ]));
+        let config = load_config(old_env).await.unwrap();
+        let (config_manager, _receivers) = ConfigManager::new(config).await.unwrap();
+
+        config_manager.reload_config(new_env).await.unwrap();
+
+        assert!(logs_contain(&format!(
+            "password file {:?}",
+            new_file.path()
+        )));
+        assert!(logs_contain("ScyllaDB credentials changed: password"));
+        assert!(!logs_contain(OLD_PASSWORD));
+        assert!(!logs_contain(SENTINEL_PASSWORD));
     }
 
     #[tokio::test]
