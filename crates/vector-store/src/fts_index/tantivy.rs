@@ -412,7 +412,7 @@ pub(crate) fn new(
                         }
                     }
                 }
-                _ = indexes.commit_interval_tick() => indexes.commit_or_reload().await,
+                _ = indexes.commit_interval_tick() => indexes.commit_or_reload(),
             }
         }
         debug!("fts index actor finished for {key}");
@@ -742,7 +742,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        // Each added document holds a Fullscan sender clone in the writer's uncommitted guards.
+        // Each added document holds a Fullscan sender clone until it is searchable.
         // Dropping our own sender leaves only those clones alive, so `recv` returns `None` exactly
         // when the guards are cleared - i.e. once the reload after the threshold-forced commit has
         // made the documents searchable.

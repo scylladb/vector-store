@@ -216,7 +216,7 @@ pub(crate) fn new(
                         }
                     }
                 }
-                _ = indexes.commit_interval_tick() => indexes.commit_or_reload().await,
+                _ = indexes.commit_interval_tick() => indexes.commit_or_reload(),
             }
         }
         debug!("pattern index actor finished for {key}");
