@@ -10,12 +10,17 @@ use prometheus::Histogram;
 use tokio::sync::mpsc;
 
 #[derive(Debug)]
-struct CdcInProgress {
+struct InfoFullscan {
+    _guard: mpsc::Sender<()>,
+}
+
+#[derive(Debug)]
+struct InfoCdc {
     histogram: Histogram,
     timestamp: Timestamp,
 }
 
-impl Drop for CdcInProgress {
+impl Drop for InfoCdc {
     fn drop(&mut self) {
         self.histogram
             .observe(self.timestamp.elapsed().as_secs_f64());
@@ -24,10 +29,10 @@ impl Drop for CdcInProgress {
 
 /// What a change in flight holds until the index has applied it, and drops then.
 #[derive(Debug)]
-enum State {
+enum Info {
     None,
-    Fullscan(#[allow(dead_code)] mpsc::Sender<()>),
-    Cdc(#[allow(dead_code)] Box<CdcInProgress>),
+    Fullscan(#[allow(dead_code)] InfoFullscan),
+    Cdc(#[allow(dead_code)] InfoCdc),
 }
 
 /// Tells the monitor of an index, when dropped, that the index has applied the add of a row,
@@ -50,86 +55,85 @@ impl Drop for Applied {
     }
 }
 
-/// The guard of a change sent to an index, which the index drops once it has applied the change.
 #[derive(Debug)]
-pub(crate) struct ShippingLabel {
+pub(crate) struct State {
     // Dropped first: the index is marked dirty before a full scan sees the change applied.
-    _dirty: Option<DirtyFlag>,
-    _state: State,
+    dirty: Option<DirtyFlag>,
+    _info: Info,
     applied: Option<Applied>,
     #[cfg(feature = "in-progress")]
     in_progress_guard: Option<mpsc::Sender<()>>,
 }
 
+/// The guard of a change sent to an index, which the index drops once it has applied the change.
+#[derive(Debug)]
+pub(crate) struct ShippingLabel(Box<State>);
+
 impl ShippingLabel {
     #[cfg(test)]
     pub(crate) fn none() -> Self {
-        Self {
-            _dirty: None,
-            _state: State::None,
+        Self(Box::new(State {
+            dirty: None,
+            _info: Info::None,
             applied: None,
             #[cfg(feature = "in-progress")]
             in_progress_guard: None,
-        }
+        }))
     }
 
-    pub(crate) fn fullscan(tx: mpsc::Sender<()>) -> Self {
-        Self {
-            _dirty: None,
-            _state: State::Fullscan(tx),
+    pub(crate) fn fullscan(_guard: mpsc::Sender<()>) -> Self {
+        Self(Box::new(State {
+            dirty: None,
+            _info: Info::Fullscan(InfoFullscan { _guard }),
             applied: None,
             #[cfg(feature = "in-progress")]
             in_progress_guard: None,
-        }
+        }))
     }
 
     pub(crate) fn cdc(histogram: Histogram, timestamp: Timestamp) -> Self {
-        Self {
-            _dirty: None,
-            _state: State::Cdc(Box::new(CdcInProgress {
+        Self(Box::new(State {
+            dirty: None,
+            _info: Info::Cdc(InfoCdc {
                 histogram,
                 timestamp,
-            })),
+            }),
             applied: None,
             #[cfg(feature = "in-progress")]
             in_progress_guard: None,
-        }
+        }))
     }
 
     /// This guard, which also marks its index `dirty` for /metrics when the index drops it, that
     /// is once the index has applied the change (a tantivy index once a reload has made it
     /// searchable).
-    pub(crate) fn marking(self, dirty: DirtyFlag) -> Self {
-        Self {
-            _dirty: Some(dirty),
-            ..self
-        }
+    pub(crate) fn marking(mut self, dirty: DirtyFlag) -> Self {
+        self.0.dirty = Some(dirty);
+        self
     }
 
     /// A guard for another change of the same row, which marks the index dirty when dropped as
     /// this one does, and holds nothing else.
     pub(crate) fn marker(&self) -> Self {
-        Self {
-            _dirty: self._dirty.clone(),
-            _state: State::None,
+        Self(Box::new(State {
+            dirty: self.0.dirty.clone(),
+            _info: Info::None,
             applied: None,
             #[cfg(feature = "in-progress")]
-            in_progress_guard: self.in_progress_guard.clone(),
-        }
+            in_progress_guard: self.0.in_progress_guard.clone(),
+        }))
     }
 
     /// Attaches `applied`, which tells the monitor the change is applied when the index calls
     /// `applied` or drops this guard, whichever comes first.
-    pub(crate) fn applying(self, applied: Applied) -> Self {
-        Self {
-            applied: Some(applied),
-            ..self
-        }
+    pub(crate) fn applying(mut self, applied: Applied) -> Self {
+        self.0.applied = Some(applied);
+        self
     }
 
     /// Called by an index that holds the guard after applying the change.
     pub(crate) fn applied(&mut self) {
-        self.applied = None;
+        self.0.applied = None;
     }
 
     /// Takes this guard, leaving one that only marks the index (`marker`), so that the later
@@ -141,12 +145,12 @@ impl ShippingLabel {
 
     #[cfg(test)]
     pub(crate) fn is_none(&self) -> bool {
-        matches!(self._state, State::None)
+        matches!(self.0._info, Info::None)
     }
 
     #[cfg(test)]
     pub(crate) fn is_fullscan(&self) -> bool {
-        matches!(self._state, State::Fullscan(_))
+        matches!(self.0._info, Info::Fullscan(_))
     }
 
     #[cfg(feature = "in-progress")]
