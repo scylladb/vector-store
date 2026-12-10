@@ -180,7 +180,6 @@ async fn assert_ann_served_by(
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[tokio::test]
-#[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
 async fn ann_routes_to_serving_index_while_replacement_is_bootstrapping() {
     crate::enable_tracing();
     let (client, db, _keep) = setup().await;
@@ -282,7 +281,6 @@ async fn setup_oldest_and_replacement() -> (HttpClient, impl Sized, IndexMetadat
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[tokio::test]
-#[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
 async fn ann_routes_to_newest_serving_index() {
     crate::enable_tracing();
     let (client, _keep, oldest, replacement) = setup_oldest_and_replacement().await;
@@ -322,7 +320,6 @@ async fn post_ann_with_return_columns(
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[tokio::test]
-#[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
 async fn ann_return_columns_does_not_affect_routing() {
     crate::enable_tracing();
     let (client, db, _keep) = setup().await;
@@ -392,7 +389,6 @@ async fn ann_return_columns_does_not_affect_routing() {
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[tokio::test]
-#[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
 async fn ann_with_routing_disabled_is_not_rerouted() {
     crate::enable_tracing();
     let (client, _keep, oldest, _replacement) = setup_oldest_and_replacement().await;
@@ -409,7 +405,6 @@ async fn ann_with_routing_disabled_is_not_rerouted() {
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[tokio::test]
-#[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
 async fn ann_with_routing_field_omitted_routes_to_newest_serving_index() {
     crate::enable_tracing();
     let (client, _keep, oldest, replacement) = setup_oldest_and_replacement().await;
@@ -430,7 +425,6 @@ async fn ann_with_routing_field_omitted_routes_to_newest_serving_index() {
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[tokio::test]
-#[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
 async fn ann_routes_to_newest_local_index_with_same_score() {
     crate::enable_tracing();
     let (client, db, _keep) = setup().await;
@@ -498,7 +492,6 @@ async fn ann_routes_to_newest_local_index_with_same_score() {
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[tokio::test]
-#[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
 async fn ann_routes_to_local_index_with_more_matching_partition_key_columns() {
     crate::enable_tracing();
     let (client, db, _keep) = setup().await;
@@ -573,7 +566,6 @@ async fn ann_routes_to_local_index_with_more_matching_partition_key_columns() {
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[tokio::test]
-#[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
 async fn ann_routes_to_local_index_with_filter_columns_covering_restriction() {
     crate::enable_tracing();
     let (client, db, _keep) = setup().await;
@@ -657,7 +649,6 @@ async fn ann_routes_to_local_index_with_filter_columns_covering_restriction() {
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[tokio::test]
-#[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
 async fn ann_routes_to_global_index_with_filter_columns_covering_restriction() {
     crate::enable_tracing();
     let (client, db, _keep) = setup().await;
@@ -732,7 +723,6 @@ async fn ann_routes_to_global_index_with_filter_columns_covering_restriction() {
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[tokio::test]
-#[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
 async fn ann_routes_to_local_index_when_pk_restrictions_match() {
     crate::enable_tracing();
     let (client, db, _keep) = setup().await;
@@ -800,7 +790,6 @@ async fn ann_routes_to_local_index_when_pk_restrictions_match() {
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[tokio::test]
-#[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
 async fn ann_routes_to_global_index_without_pk_restrictions() {
     crate::enable_tracing();
     let (client, db, _keep) = setup().await;

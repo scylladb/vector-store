@@ -24,7 +24,6 @@ default = []
 dev-tools = []
 hotpath = ["hotpath/hotpath"]
 console = ["console-subscriber"]
-slow-test-hooks = []
 test-utils = []
 
 [dependencies]

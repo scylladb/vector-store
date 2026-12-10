@@ -884,7 +884,7 @@ async fn post_index_ann(
             }
         };
 
-        #[cfg(feature = "slow-test-hooks")]
+        #[cfg(feature = "test-utils")]
         state
             .internals
             .increment_counter(format!(

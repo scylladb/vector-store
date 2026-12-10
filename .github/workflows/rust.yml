@@ -60,9 +60,6 @@ jobs:
     - name: Run cargo-clippy checks with dev-dependency features
       run: cargo clippy --all-targets --workspace -- -Dwarnings
 
-    - name: Run cargo-clippy checks for test-hooks feature flag
-      run: cargo clippy --features slow-test-hooks --all-targets --workspace -- -Dwarnings
-
   cargo-fmt:
     needs: ["rust-check-code-changes"]
     if: needs.rust-check-code-changes.outputs.code-changed == 'true'
@@ -110,7 +107,7 @@ jobs:
       # Fails crates/cosine-kernels' tests if its AVX2 kernel did not run.
       env:
         COSINE_KERNELS_EXPECTED: haswell
-      run: cargo test --features dev-tools,slow-test-hooks --verbose --all-targets --workspace --exclude vector-search-validator
+      run: cargo test --features dev-tools --verbose --all-targets --workspace --exclude vector-search-validator
 
   # The test job above runs on x86, so crates/cosine-kernels' tests of its
   # aarch64 kernels, the ones Vector Store runs on Graviton, would skip them.
