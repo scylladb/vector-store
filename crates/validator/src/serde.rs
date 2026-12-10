@@ -7,6 +7,7 @@ use crate::TestActors;
 use crate::common;
 use crate::common::*;
 use scylla::statement::{Consistency, Statement};
+use scylla::value::CqlTimestamp;
 use scylla::value::CqlValue;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -190,6 +191,47 @@ async fn test_varint_filter(actors: Arc<TestActors>) {
         1,
         "ck > 98765432109876543209 should return {{98765432109876543210}} (requires BigInt, not i64)"
     );
+
+    drop_keyspace(&session, &keyspace).await;
+}
+
+/// Reproducer for VECTOR-1250: a timestamp key returned one millisecond off
+/// made ScyllaDB drop the row from an ANN result without an error.
+#[e2etest::test(group = serde)]
+async fn test_timestamp_key_is_returned_exactly(actors: Arc<TestActors>) {
+    // 2017-04-01 13:43:08.030+0000, one of the values that came back lower.
+    const CREATED_AT: i64 = 1_491_054_188_030;
+
+    let (session, clients) = common::prepare_connection(&actors).await;
+    let keyspace = create_keyspace(&session).await;
+
+    for columns in [
+        "id int, created_at timestamp, vec vector<float, 3>, PRIMARY KEY (id, created_at)",
+        "created_at timestamp PRIMARY KEY, id int, vec vector<float, 3>",
+    ] {
+        let table = create_table(&session, columns, None).await;
+        session
+            .query_unpaged(
+                format!("INSERT INTO {table} (id, created_at, vec) VALUES (1, ?, [1.0, 2.0, 3.0])"),
+                (CqlTimestamp(CREATED_AT),),
+            )
+            .await
+            .expect("failed to insert data");
+
+        let index = create_index(CreateIndexQuery::new(&session, &clients, &table, "vec")).await;
+        wait_for_index_count(&clients, &index, 1).await;
+
+        let found: Vec<i64> = get_query_rows::<(CqlTimestamp,)>(
+            format!("SELECT created_at FROM {table} ORDER BY vec ANN OF [1.0, 2.0, 3.0] LIMIT 1"),
+            (),
+            &session,
+        )
+        .await
+        .into_iter()
+        .map(|(created_at,)| created_at.0)
+        .collect();
+        assert_eq!(found, [CREATED_AT], "table with ({columns})");
+    }
 
     drop_keyspace(&session, &keyspace).await;
 }

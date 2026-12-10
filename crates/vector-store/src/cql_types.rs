@@ -84,11 +84,7 @@ pub(crate) fn to_json(value: CqlValue) -> anyhow::Result<Value> {
             TryInto::<Date>::try_into(value)?.format(&Iso8601::DATE)?,
         )),
         CqlValue::Time(value) => Ok(Value::String(
-            TryInto::<Time>::try_into(value)?
-                .format(&Iso8601::TIME)?
-                .strip_prefix("T")
-                .ok_or_else(|| anyhow!("CqlValue::Time: wrong formatting detected"))?
-                .to_string(), // remove 'T' prefix added by time crate
+            TryInto::<Time>::try_into(value)?.format(&Iso8601::TIME)?,
         )),
         CqlValue::Timestamp(value) => Ok(Value::String(
             TryInto::<OffsetDateTime>::try_into(value)?.format({
@@ -407,6 +403,8 @@ mod tests {
     use scylla::value::Counter;
     use scylla::value::CqlDecimal;
     use scylla::value::CqlDuration;
+    use scylla::value::CqlTime;
+    use scylla::value::CqlTimestamp;
     use std::net::Ipv4Addr;
     use std::net::Ipv6Addr;
     use uuid::Uuid;
@@ -563,20 +561,7 @@ mod tests {
                     .into()
             ))
             .unwrap(),
-            Value::String(
-                // truncate microseconds
-                OffsetDateTime::from_unix_timestamp(123456789)
-                    .unwrap()
-                    .format({
-                        const CONFIG: u128 = Config::DEFAULT
-                            .set_time_precision(TimePrecision::Second {
-                                decimal_digits: NonZero::new(3),
-                            })
-                            .encode();
-                        &Iso8601::<CONFIG>
-                    })
-                    .unwrap()
-            )
+            Value::String("1973-11-29T21:33:09.000Z".to_string())
         );
         assert!(to_json(CqlValue::Float(f32::NAN)).is_err());
         assert!(to_json(CqlValue::Double(f64::NAN)).is_err());
@@ -1252,5 +1237,57 @@ mod tests {
         );
         // On an equal prefix the shorter IPv4 form sorts first.
         assert_eq!(cmp(&v4(0, 0, 0, 0), &v6("::")), Some(Ordering::Less));
+    }
+
+    /// VECTOR-1250: `time` 0.3.47 wrote about 1% of the timestamps one
+    /// millisecond lower. The expected text is built without the crate.
+    #[test]
+    fn timestamp_keeps_every_millisecond() {
+        // The minute of the value in VECTOR-1250 and one before the epoch.
+        for (minute, prefix) in [
+            (1_491_054_180_000, "2017-04-01T13:43"),
+            (-60_000, "1969-12-31T23:59"),
+        ] {
+            for ms in 0..60_000 {
+                let value = CqlValue::Timestamp(CqlTimestamp(minute + ms));
+                let text = format!("{prefix}:{:02}.{:03}Z", ms / 1000, ms % 1000);
+                assert_eq!(to_json(value.clone()).unwrap(), Value::String(text.clone()));
+                assert_eq!(
+                    from_json(Value::String(text), &NativeType::Timestamp).unwrap(),
+                    value
+                );
+            }
+        }
+    }
+
+    /// A time of day is written and read back with its nanoseconds.
+    #[test]
+    fn time_round_trips_with_nanoseconds() {
+        const SECOND: i64 = 1_000_000_000;
+        const MINUTE: i64 = 60 * SECOND;
+        let check = |ns: i64, text: String| {
+            let value = CqlValue::Time(CqlTime(ns));
+            assert_eq!(to_json(value.clone()).unwrap(), Value::String(text.clone()));
+            assert_eq!(
+                from_json(Value::String(text), &NativeType::Time).unwrap(),
+                value
+            );
+        };
+
+        // The step changes every digit of the fraction.
+        for ns in (0..MINUTE).step_by(999_983) {
+            check(
+                (12 * 60 + 10) * MINUTE + ns,
+                format!("12:10:{:02}.{:09}", ns / SECOND, ns % SECOND),
+            );
+        }
+
+        // The ends of the day and components of one digit.
+        check(0, "00:00:00.000000000".to_string());
+        check(
+            (9 * 60 + 5) * MINUTE + 7 * SECOND + 1,
+            "09:05:07.000000001".to_string(),
+        );
+        check(24 * 60 * MINUTE - 1, "23:59:59.999999999".to_string());
     }
 }
