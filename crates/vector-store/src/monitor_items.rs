@@ -534,7 +534,7 @@ mod tests {
                     primary_key,
                     operation: DbIndexedOperation::Upsert(values),
                 },
-                ShippingLabel::none(),
+                ShippingLabel::empty(),
             ))
             .await
             .unwrap();
@@ -747,7 +747,7 @@ mod tests {
                     primary_key,
                     operation: DbIndexedOperation::Upsert(values),
                 },
-                ShippingLabel::none(),
+                ShippingLabel::empty(),
             ))
             .await
             .unwrap();
@@ -760,7 +760,7 @@ mod tests {
         else {
             unreachable!();
         };
-        assert!(shipping_label.is_none());
+        assert!(shipping_label.is_empty());
         assert_eq!(primary_id, 2.into());
         assert_eq!(partition_id, 3.into());
         let removal = shipping_label;
@@ -836,7 +836,10 @@ mod tests {
                 primary_key: [CqlValue::Int(1)].into(),
                 operation,
             };
-            tx_db_rows.send((row, ShippingLabel::none())).await.unwrap();
+            tx_db_rows
+                .send((row, ShippingLabel::empty()))
+                .await
+                .unwrap();
         }
 
         let Some(VsIndexModify::AddVector {
@@ -920,7 +923,7 @@ mod tests {
                     primary_key,
                     operation: DbIndexedOperation::Upsert(values),
                 },
-                ShippingLabel::none(),
+                ShippingLabel::empty(),
             ))
             .await
             .unwrap();
@@ -949,7 +952,7 @@ mod tests {
         else {
             unreachable!();
         };
-        assert!(shipping_label.is_none());
+        assert!(shipping_label.is_empty());
         assert_eq!(primary_id, 3.into());
         assert_eq!(partition_id, 4.into());
         let removal = shipping_label;
@@ -964,7 +967,7 @@ mod tests {
         else {
             unreachable!();
         };
-        assert!(shipping_label.is_none());
+        assert!(shipping_label.is_empty());
         assert_eq!(primary_id, 5.into());
         assert_eq!(partition_id, 4.into());
         assert_eq!(embedding, vec![20.].into());
@@ -1016,7 +1019,7 @@ mod tests {
                     primary_key,
                     operation: DbIndexedOperation::Upsert(values),
                 },
-                ShippingLabel::none(),
+                ShippingLabel::empty(),
             ))
             .await
             .unwrap();
@@ -1077,7 +1080,7 @@ mod tests {
                     primary_key,
                     operation: DbIndexedOperation::Delete(Timestamp::from_millis(10)),
                 },
-                ShippingLabel::none(),
+                ShippingLabel::empty(),
             ))
             .await
             .unwrap();
@@ -1138,7 +1141,7 @@ mod tests {
                     primary_key,
                     operation: DbIndexedOperation::Upsert(values),
                 },
-                ShippingLabel::none(),
+                ShippingLabel::empty(),
             ))
             .await
             .unwrap();

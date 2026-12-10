@@ -30,7 +30,7 @@ impl Drop for InfoCdc {
 /// What a change in flight holds until the index has applied it, and drops then.
 #[derive(Debug)]
 enum Info {
-    None,
+    Empty,
     Fullscan(#[allow(dead_code)] InfoFullscan),
     Cdc(#[allow(dead_code)] InfoCdc),
 }
@@ -71,10 +71,10 @@ pub(crate) struct ShippingLabel(Box<State>);
 
 impl ShippingLabel {
     #[cfg(test)]
-    pub(crate) fn none() -> Self {
+    pub(crate) fn empty() -> Self {
         Self(Box::new(State {
             dirty: None,
-            _info: Info::None,
+            _info: Info::Empty,
             applied: None,
             #[cfg(feature = "in-progress")]
             in_progress_guard: None,
@@ -117,7 +117,7 @@ impl ShippingLabel {
     pub(crate) fn marker(&self) -> Self {
         Self(Box::new(State {
             dirty: self.0.dirty.clone(),
-            _info: Info::None,
+            _info: Info::Empty,
             applied: None,
             #[cfg(feature = "in-progress")]
             in_progress_guard: self.0.in_progress_guard.clone(),
@@ -144,8 +144,8 @@ impl ShippingLabel {
     }
 
     #[cfg(test)]
-    pub(crate) fn is_none(&self) -> bool {
-        matches!(self.0._info, Info::None)
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self.0._info, Info::Empty)
     }
 
     #[cfg(test)]
@@ -154,10 +154,11 @@ impl ShippingLabel {
     }
 
     #[cfg(feature = "in-progress")]
-    pub(crate) fn with_in_progress_guard(self, benches_guard: Option<mpsc::Sender<()>>) -> Self {
-        Self {
-            in_progress_guard: benches_guard,
-            ..self
-        }
+    pub(crate) fn with_in_progress_guard(
+        mut self,
+        benches_guard: Option<mpsc::Sender<()>>,
+    ) -> Self {
+        self.0.in_progress_guard = benches_guard;
+        self
     }
 }
