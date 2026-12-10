@@ -28,7 +28,7 @@ use scylla_cdc::consumer::ConsumerFactory;
 use scylla_cdc::consumer::OperationType;
 use std::collections::HashMap;
 use std::sync::Arc;
-#[cfg(feature = "in-progress")]
+#[cfg(any(test, feature = "test-utils"))]
 use tap::Pipe;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
@@ -78,7 +78,7 @@ impl<T: DbDriver> CdcConsumerData<T> {
             timestamp,
         );
 
-        #[cfg(feature = "in-progress")]
+        #[cfg(any(test, feature = "test-utils"))]
         let shipping_label = shipping_label.pipe(|shipping_label| {
             if let Some(in_progress_guard) = self.db_driver.make_in_progress_guard(&primary_key) {
                 shipping_label.with_in_progress_guard(in_progress_guard)
@@ -182,7 +182,7 @@ impl<T: DbDriver> CdcConsumer<T> {
             self.timestamp,
         );
 
-        #[cfg(feature = "in-progress")]
+        #[cfg(any(test, feature = "test-utils"))]
         let shipping_label = shipping_label.pipe(|shipping_label| {
             if let Some(in_progress_guard) = self
                 .consumer_data

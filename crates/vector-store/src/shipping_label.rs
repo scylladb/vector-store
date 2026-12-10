@@ -61,7 +61,7 @@ pub(crate) struct State {
     dirty: Option<DirtyFlag>,
     _info: Info,
     applied: Option<Applied>,
-    #[cfg(feature = "in-progress")]
+    #[cfg(any(test, feature = "test-utils"))]
     in_progress_guard: Option<mpsc::Sender<()>>,
 }
 
@@ -76,7 +76,6 @@ impl ShippingLabel {
             dirty: None,
             _info: Info::Empty,
             applied: None,
-            #[cfg(feature = "in-progress")]
             in_progress_guard: None,
         }))
     }
@@ -86,7 +85,7 @@ impl ShippingLabel {
             dirty: None,
             _info: Info::Fullscan(InfoFullscan { _guard }),
             applied: None,
-            #[cfg(feature = "in-progress")]
+            #[cfg(any(test, feature = "test-utils"))]
             in_progress_guard: None,
         }))
     }
@@ -99,7 +98,7 @@ impl ShippingLabel {
                 timestamp,
             }),
             applied: None,
-            #[cfg(feature = "in-progress")]
+            #[cfg(any(test, feature = "test-utils"))]
             in_progress_guard: None,
         }))
     }
@@ -119,7 +118,7 @@ impl ShippingLabel {
             dirty: self.0.dirty.clone(),
             _info: Info::Empty,
             applied: None,
-            #[cfg(feature = "in-progress")]
+            #[cfg(any(test, feature = "test-utils"))]
             in_progress_guard: self.0.in_progress_guard.clone(),
         }))
     }
@@ -153,7 +152,7 @@ impl ShippingLabel {
         matches!(self.0._info, Info::Fullscan(_))
     }
 
-    #[cfg(feature = "in-progress")]
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn with_in_progress_guard(mut self, benches_guard: mpsc::Sender<()>) -> Self {
         self.0.in_progress_guard = Some(benches_guard);
         self

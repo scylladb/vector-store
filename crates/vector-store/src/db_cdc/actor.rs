@@ -547,7 +547,7 @@ fn spawn_handler_task(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db_driver::tests::UnimplementedDbDriver;
+    use crate::db_driver::tests::MockDbDriver;
     use prometheus::Encoder;
     use prometheus::TextEncoder;
 
@@ -576,7 +576,7 @@ mod tests {
         let metrics = Arc::new(Metrics::new());
 
         // The gauge must be present immediately, even for a reader that never starts.
-        let _state = new_state(UnimplementedDbDriver, Arc::clone(&metrics));
+        let _state = new_state(MockDbDriver, Arc::clone(&metrics));
 
         let output = metric_families_text(&metrics);
         assert!(
@@ -588,7 +588,7 @@ mod tests {
     #[tokio::test]
     async fn stop_on_freshly_created_state_sets_reader_up_to_zero() {
         let metrics = Arc::new(Metrics::new());
-        let mut state = new_state(UnimplementedDbDriver, Arc::clone(&metrics));
+        let mut state = new_state(MockDbDriver, Arc::clone(&metrics));
 
         // Never started: `stop()` should be a no-op but must still report the reader as down.
         state.stop().await;

@@ -1251,7 +1251,6 @@ impl DbDriver for DbBasic {
         unimplemented!()
     }
 
-    #[cfg(feature = "in-progress")]
     fn make_in_progress_guard(&self, primary_key: &PrimaryKey) -> Option<mpsc::Sender<()>> {
         self.0
             .read()

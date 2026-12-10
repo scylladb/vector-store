@@ -37,7 +37,6 @@ use vector_store::Quantization;
 use vector_store::SpaceType;
 
 #[tokio::test]
-#[cfg_attr(not(feature = "in-progress"), ignore = "requires in-progress")]
 /// The test case scenario:
 /// - start scylla cluster
 /// - create a keyspace and a table with 1_000 vectors
