@@ -285,7 +285,10 @@ mod tests {
     async fn rm_doc(sender: &mpsc::Sender<PatternIndex>, primary: u64) {
         let (tx, mut rx) = mpsc::channel(1);
         sender
-            .remove_document(primary.into(), ShippingLabel::fullscan(tx))
+            .remove_document(
+                primary.into(),
+                ShippingLabel::empty().with_in_progress_guard(tx),
+            )
             .await
             .unwrap();
         rx.recv().await;
@@ -301,7 +304,11 @@ mod tests {
         for &(primary, content) in docs {
             let (tx, rx) = mpsc::channel(1);
             sender
-                .add_document(primary.into(), content.into(), ShippingLabel::fullscan(tx))
+                .add_document(
+                    primary.into(),
+                    content.into(),
+                    ShippingLabel::empty().with_in_progress_guard(tx),
+                )
                 .await
                 .unwrap();
             receivers.push(rx);
