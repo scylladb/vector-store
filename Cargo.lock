@@ -6526,6 +6526,7 @@ dependencies = [
  "rand 0.10.1",
  "rcgen",
  "regex",
+ "regex-syntax",
  "reqwest 0.12.28",
  "rstest",
  "rustls",
