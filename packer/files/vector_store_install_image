@@ -5,6 +5,7 @@
 
 import os
 import sys
+import glob
 import shlex
 import shutil
 import hashlib
@@ -72,6 +73,29 @@ MIN_KERNEL_VERSION = {'aws': '7.0.0-1017.18', 'gce': '7.0.0-1017.19'}
 CLASSIC_SUDO = '/usr/bin/sudo.ws'
 SUDO_ENV_PROBE = 'VECTOR_STORE_IMAGE_SUDO_PROBE'
 
+# Time sources for chrony, per cloud. The base image's chrony configuration
+# synchronises only while one of Ubuntu's public NTS servers (ntp.ubuntu.com)
+# is reachable, even with the cloud's own time service listed too (Canonical
+# adds Amazon's on AWS): with NTS sources configured, chrony uses another
+# source only if they agree with it. So on AWS a node with no route to the
+# internet, such as one of a cluster without public IPs, never synchronised
+# its clock. Every cloud serves time on a link-local address that needs no
+# internet. This is the configuration of the ScyllaDB machine image
+# (scylladb/scylla-machine-image, configure_chrony() in
+# packer/scylla_install_image), so that Vector Store nodes keep the same time
+# as the ScyllaDB nodes they read from; keep the two in sync.
+CHRONY_SOURCES = {
+    # Amazon Time Sync Service, and AWS's public pool for when it is unreachable
+    'aws': 'server 169.254.169.123 prefer iburst minpoll 4 maxpoll 4\n'
+           'pool time.aws.com iburst\n',
+    # the metadata server alone: Google advises against mixing it with other
+    # servers, because it smears leap seconds and public servers do not
+    'gce': 'server metadata.google.internal prefer iburst\n',
+}
+CHRONY_CONF = '/etc/chrony/chrony.conf'
+CLOUD_INIT_NTP_CONF = '/etc/cloud/cloud.cfg.d/99-disable-ntp.cfg'
+VECTOR_STORE_TIME_SYNC_DROPIN = '/etc/systemd/system/vector-store.service.d/10-time-sync.conf'
+
 def run(template_cmd, shell=False):
     cmd = template_cmd.format(_HOME=HOME_DIR, _USER=USER)
     if dry_run:
@@ -100,6 +124,14 @@ def chdir(template_dir):
     if verbose:
         print('cd ', dir)
     os.chdir(dir)
+
+def write_file(path, content):
+    if dry_run:
+        print(f'write {path}:\n{content}')
+        return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w') as f:
+        f.write(content)
 
 def pip_externally_managed():
     # PEP 668: a distribution marks its Python as externally managed with this
@@ -316,6 +348,58 @@ def disable_syslog():
     # journald already keeps every log; rsyslog would just duplicate it into /var/log files.
     run('apt-get remove --purge -y rsyslog')
 
+def get_chrony_sources(cloud):
+    if cloud not in CHRONY_SOURCES:
+        raise ValueError(f'unknown cloud {cloud}, expected one of {sorted(CHRONY_SOURCES)}')
+    return CHRONY_SOURCES[cloud]
+
+def build_chrony_conf(cloud):
+    # the whole configuration: the sources and the settings the ScyllaDB
+    # machine image uses for every cloud
+    sources = get_chrony_sources(cloud)
+    return f'''\
+# chrony configuration for {cloud}
+# managed by vector_store_install_image, do not edit manually
+
+{sources}
+makestep 1.0 3
+driftfile /var/lib/chrony/drift
+rtcsync
+logdir /var/log/chrony
+maxupdateskew 100.0
+leapsectz right/UTC
+'''
+
+def configure_chrony(cloud):
+    # See CHRONY_SOURCES. Ubuntu 26.04 ships chrony; install it anyway, so the
+    # image does not depend on which time daemon the base image chose
+    conf = build_chrony_conf(cloud)
+    run('env DEBIAN_FRONTEND=noninteractive apt-get install -y chrony')
+    # cloud-init's ntp module would rewrite the configuration at boot; on GCP
+    # it does, pointing chrony at the metadata server with its own template
+    write_file(CLOUD_INIT_NTP_CONF, 'ntp:\n  enabled: false\n')
+    # chrony.conf below is the whole configuration: remove the vendor files
+    # (Ubuntu's NTS servers in sources.d, its NTS settings and Canonical's
+    # cloud sources in conf.d) and any other drop-in
+    for path in glob.glob('/etc/chrony/sources.d/*') + glob.glob('/etc/chrony/conf.d/*'):
+        if dry_run:
+            print(f'remove {path}')
+        elif os.path.isdir(path) and not os.path.islink(path):
+            # rmtree() refuses a symlink, even one to a directory
+            shutil.rmtree(path)
+        else:
+            os.remove(path)
+    write_file(CHRONY_CONF, conf)
+    # fail the build rather than ship a configuration chronyd refuses to start
+    # with, such as a directive a newer chrony no longer knows
+    run(f'chronyd -p -f {CHRONY_CONF}')
+    # chrony-wait reaches time-sync.target once the clock is synchronised, or
+    # after its timeout of 3 minutes, and vector-store waits for that target, as
+    # scylla-server does on the ScyllaDB nodes
+    run('systemctl enable chrony-wait.service')
+    write_file(VECTOR_STORE_TIME_SYNC_DROPIN, '[Unit]\nAfter=time-sync.target\nWants=time-sync.target\n')
+    run('systemctl daemon-reload')
+
 def wait_for_nic_before_cloud_init():
     # cloud-init gives up on the EC2 datasource when no NIC exists yet, and
     # the ENA driver sometimes creates ens5 after cloud-init-local starts
@@ -360,6 +444,7 @@ if __name__ == '__main__':
     install_vector_store(args.version, args.arch)
     install_observability_agents(args.arch)
     install_service()
+    configure_chrony(args.cloud)
     configure_journald()
     disable_syslog()
     install_pip_package()
