@@ -154,11 +154,8 @@ impl ShippingLabel {
     }
 
     #[cfg(feature = "in-progress")]
-    pub(crate) fn with_in_progress_guard(
-        mut self,
-        benches_guard: Option<mpsc::Sender<()>>,
-    ) -> Self {
-        self.0.in_progress_guard = benches_guard;
+    pub(crate) fn with_in_progress_guard(mut self, benches_guard: mpsc::Sender<()>) -> Self {
+        self.0.in_progress_guard = Some(benches_guard);
         self
     }
 }

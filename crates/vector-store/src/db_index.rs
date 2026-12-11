@@ -773,9 +773,15 @@ async fn scan_ranges(
                         let shipping_label = ShippingLabel::fullscan(tx_in_progress_guard);
 
                         #[cfg(feature = "in-progress")]
-                        let shipping_label = shipping_label.with_in_progress_guard(
-                            db_driver.make_in_progress_guard(&row.primary_key),
-                        );
+                        let shipping_label = shipping_label.pipe(|shipping_label| {
+                            if let Some(in_progress_guard) =
+                                db_driver.make_in_progress_guard(&row.primary_key)
+                            {
+                                shipping_label.with_in_progress_guard(in_progress_guard)
+                            } else {
+                                shipping_label
+                            }
+                        });
 
                         _ = tx.send((row, shipping_label)).await;
                     }

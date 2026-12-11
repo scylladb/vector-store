@@ -28,6 +28,8 @@ use scylla_cdc::consumer::ConsumerFactory;
 use scylla_cdc::consumer::OperationType;
 use std::collections::HashMap;
 use std::sync::Arc;
+#[cfg(feature = "in-progress")]
+use tap::Pipe;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tracing::debug;
@@ -77,8 +79,13 @@ impl<T: DbDriver> CdcConsumerData<T> {
         );
 
         #[cfg(feature = "in-progress")]
-        let shipping_label = shipping_label
-            .with_in_progress_guard(self.db_driver.make_in_progress_guard(&primary_key));
+        let shipping_label = shipping_label.pipe(|shipping_label| {
+            if let Some(in_progress_guard) = self.db_driver.make_in_progress_guard(&primary_key) {
+                shipping_label.with_in_progress_guard(in_progress_guard)
+            } else {
+                shipping_label
+            }
+        });
 
         let Some(row) = rows_result else {
             // If no row is found for the primary key, it is deleted
@@ -176,11 +183,17 @@ impl<T: DbDriver> CdcConsumer<T> {
         );
 
         #[cfg(feature = "in-progress")]
-        let shipping_label = shipping_label.with_in_progress_guard(
-            self.consumer_data
+        let shipping_label = shipping_label.pipe(|shipping_label| {
+            if let Some(in_progress_guard) = self
+                .consumer_data
                 .db_driver
-                .make_in_progress_guard(&row.primary_key),
-        );
+                .make_in_progress_guard(&row.primary_key)
+            {
+                shipping_label.with_in_progress_guard(in_progress_guard)
+            } else {
+                shipping_label
+            }
+        });
 
         let _ = self.consumer_data.tx.send((row, shipping_label)).await;
     }
