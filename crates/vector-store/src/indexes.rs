@@ -79,6 +79,17 @@ impl From<&IndexMetadata> for RoutingGroupKey {
     }
 }
 
+/// The restrictions of a full-text or pattern query, as routing sees them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TextRestrictions {
+    /// The query restricts nothing.
+    None,
+    /// Every restriction is a single-column `==` on one of these columns.
+    Equality(Vec<ColumnName>),
+    /// The query holds a restriction of another kind.
+    Other,
+}
+
 pub(crate) struct IndexEntry<I, D = ()> {
     index: mpsc::Sender<I>,
     _monitor: mpsc::Sender<MonitorItems>,
@@ -275,6 +286,20 @@ impl FtsIndexEntry {
     pub(crate) fn options(&self) -> &crate::IndexOptionsFts {
         &self.data.options
     }
+
+    /// A global index serves only a query without restrictions. A local one
+    /// serves only a query that restricts exactly its partition key columns,
+    /// each with `==`.
+    fn serves(&self, restrictions: &TextRestrictions) -> bool {
+        match (&self.partitioning, restrictions) {
+            (DbIndexPartitioning::Global, TextRestrictions::None) => true,
+            (DbIndexPartitioning::Local(pk_columns), TextRestrictions::Equality(columns)) => {
+                columns.len() == pk_columns.len().get()
+                    && pk_columns.iter().all(|col| columns.contains(col))
+            }
+            _ => false,
+        }
+    }
 }
 
 impl PatternIndexEntry {
@@ -338,6 +363,22 @@ pub(crate) struct BestVsIndex {
     pub(crate) filtering_columns: NonemptyArc<ColumnName>,
     pub(crate) table_columns: Arc<HashMap<ColumnName, NativeType>>,
     pub(crate) needs_filtering: NeedsFiltering,
+}
+
+pub(crate) struct BestTextIndex<I> {
+    pub(crate) key: IndexKey,
+    pub(crate) index: mpsc::Sender<I>,
+    pub(crate) primary_key_columns: NonemptyArc<ColumnName>,
+}
+
+impl<I> BestTextIndex<I> {
+    fn new<D>(key: &IndexKey, entry: &IndexEntry<I, D>) -> Self {
+        Self {
+            key: key.clone(),
+            index: entry.index.clone(),
+            primary_key_columns: entry.primary_key_columns.clone(),
+        }
+    }
 }
 
 /// An index present in the schema that Vector Store skipped at discovery.
@@ -572,5 +613,18 @@ impl Indexes {
                 table_columns: Arc::clone(&entry.data.table_columns),
                 needs_filtering,
             })
+    }
+
+    pub(crate) fn best_fts_index(
+        &self,
+        key: &IndexKey,
+        restrictions: &TextRestrictions,
+        routing: bool,
+    ) -> BestIndexState<BestTextIndex<FtsIndex>> {
+        self.fts
+            .best(key, routing, |entry| {
+                entry.serves(restrictions).then_some(())
+            })
+            .map(|(key, entry, ())| BestTextIndex::new(key, entry))
     }
 }

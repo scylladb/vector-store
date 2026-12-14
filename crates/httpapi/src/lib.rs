@@ -498,8 +498,13 @@ pub struct Vector(Vec<f32>);
 pub struct PostIndexBm25Request {
     /// The text query to search for.
     pub query: String,
+    /// Restrictions of the query. A local index answers only a query that restricts each of its partition key columns with `==` and nothing else. A global index answers only a query without restrictions.
+    pub filter: Option<PostIndexAnnFilter>,
     #[serde(default)]
     pub limit: Limit,
+    /// By default, the query may be routed to a different, better-matching full-text index on the same column. Set to `false` to force the query to be served by exactly the index named in the URL.
+    #[serde(default = "default_routing")]
+    pub routing: bool,
 }
 
 #[derive(serde::Deserialize, serde::Serialize, utoipa::ToSchema)]
