@@ -562,4 +562,20 @@ impl Indexes {
             routing,
         )
     }
+
+    pub(crate) fn best_fts_index(
+        &self,
+        key: &IndexKey,
+        equality_columns: &[ColumnName],
+        range_columns: &[ColumnName],
+        routing: bool,
+    ) -> BestIndexState<FtsIndex, FtsIndexData> {
+        self.best_index_in(
+            &self.fts_entries,
+            key,
+            equality_columns,
+            range_columns,
+            routing,
+        )
+    }
 }

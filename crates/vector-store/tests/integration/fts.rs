@@ -14,6 +14,7 @@ use crate::db_basic::Table;
 use crate::wait_for;
 use httpapi::IndexNotReadyReason;
 use httpapi::IndexStatus;
+use httpapi::PostIndexBm25Request;
 use httpclient::HttpClient;
 use reqwest::StatusCode;
 use scylla::cluster::metadata::ColumnType;
@@ -405,12 +406,17 @@ async fn fts_bm25_search_returns_503_and_index_building_reason_when_index_is_bui
     )
     .await;
 
+    // Without routing, as the serving index on the same column would answer.
     let response = client
-        .post_bm25(
+        .post_bm25_data(
             &keyspace_name,
             &index_name,
-            "hello".into(),
-            NonZeroUsize::new(10).unwrap().into(),
+            &PostIndexBm25Request {
+                query: "hello".into(),
+                filter: None,
+                limit: NonZeroUsize::new(10).unwrap().into(),
+                routing: false,
+            },
         )
         .await;
 

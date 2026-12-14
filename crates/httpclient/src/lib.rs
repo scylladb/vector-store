@@ -140,13 +140,28 @@ impl HttpClient {
         query: String,
         limit: Limit,
     ) -> reqwest::Response {
-        let request = PostIndexBm25Request { query, limit };
+        let request = PostIndexBm25Request {
+            query,
+            filter: None,
+            limit,
+            routing: true,
+        };
+        self.post_bm25_data(keyspace_name, index_name, &request)
+            .await
+    }
+
+    pub async fn post_bm25_data<T: Serialize>(
+        &self,
+        keyspace_name: &KeyspaceName,
+        index_name: &IndexName,
+        data: &T,
+    ) -> reqwest::Response {
         self.client
             .post(format!(
                 "{}/indexes/{}/{}/bm25",
                 self.url_api, keyspace_name, index_name
             ))
-            .json(&request)
+            .json(data)
             .send()
             .await
             .unwrap()
