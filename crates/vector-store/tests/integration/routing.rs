@@ -882,12 +882,14 @@ const TEXT_LIMIT: usize = 5;
 #[derive(Clone, Copy, Debug)]
 enum TextSearch {
     Bm25,
+    Like,
 }
 
 impl TextSearch {
     fn kind(self) -> IndexKind {
         match self {
             Self::Bm25 => IndexKind::Fts(IndexOptionsFts::default()),
+            Self::Like => IndexKind::Pattern(IndexOptionsPattern::default()),
         }
     }
 
@@ -904,6 +906,7 @@ impl TextSearch {
         let name = index.metadata.index_name.as_ref().into();
         let mut body = match self {
             Self::Bm25 => serde_json::json!({"query": "hello", "limit": TEXT_LIMIT}),
+            Self::Like => serde_json::json!({"pattern": "hello%", "limit": TEXT_LIMIT}),
         };
         if let Some(filter) = filter {
             body["filter"] = serde_json::to_value(filter).unwrap();
@@ -913,6 +916,7 @@ impl TextSearch {
         }
         match self {
             Self::Bm25 => client.post_bm25_data(&keyspace, &name, &body).await,
+            Self::Like => client.post_like_data(&keyspace, &name, &body).await,
         }
     }
 }
@@ -1024,7 +1028,9 @@ fn eq(column: &str, value: i32) -> PostIndexAnnRestriction {
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[tokio::test]
-async fn text_query_routes_to_newest_serving_index(#[values(TextSearch::Bm25)] search: TextSearch) {
+async fn text_query_routes_to_newest_serving_index(
+    #[values(TextSearch::Bm25, TextSearch::Like)] search: TextSearch,
+) {
     crate::enable_tracing();
     let (client, _keep, oldest, replacement) = setup_oldest_and_replacement_text(search).await;
 
@@ -1036,7 +1042,7 @@ async fn text_query_routes_to_newest_serving_index(#[values(TextSearch::Bm25)] s
 #[timeout(Duration::from_secs(10))]
 #[tokio::test]
 async fn text_query_with_routing_disabled_is_not_rerouted(
-    #[values(TextSearch::Bm25)] search: TextSearch,
+    #[values(TextSearch::Bm25, TextSearch::Like)] search: TextSearch,
 ) {
     crate::enable_tracing();
     let (client, _keep, oldest, _replacement) = setup_oldest_and_replacement_text(search).await;
@@ -1047,6 +1053,7 @@ async fn text_query_with_routing_disabled_is_not_rerouted(
 
 #[rstest]
 #[case::bm25(TextSearch::Bm25, IndexKind::Pattern(IndexOptionsPattern::default()))]
+#[case::like(TextSearch::Like, IndexKind::Fts(IndexOptionsFts::default()))]
 #[timeout(Duration::from_secs(10))]
 #[tokio::test]
 async fn text_query_is_not_routed_to_newer_index_of_other_kind_on_same_column(
@@ -1071,7 +1078,7 @@ async fn text_query_is_not_routed_to_newer_index_of_other_kind_on_same_column(
 #[timeout(Duration::from_secs(10))]
 #[tokio::test]
 async fn text_query_without_restrictions_routes_to_global_index(
-    #[values(TextSearch::Bm25)] search: TextSearch,
+    #[values(TextSearch::Bm25, TextSearch::Like)] search: TextSearch,
     #[case] filter: Option<PostIndexAnnFilter>,
 ) {
     crate::enable_tracing();
@@ -1087,7 +1094,7 @@ async fn text_query_without_restrictions_routes_to_global_index(
 #[timeout(Duration::from_secs(10))]
 #[tokio::test]
 async fn text_query_with_partition_key_routes_to_local_index(
-    #[values(TextSearch::Bm25)] search: TextSearch,
+    #[values(TextSearch::Bm25, TextSearch::Like)] search: TextSearch,
 ) {
     crate::enable_tracing();
     let (client, _keep, local, global) = setup_local_and_global_text(search).await;
@@ -1113,7 +1120,7 @@ async fn text_query_with_partition_key_routes_to_local_index(
 #[timeout(Duration::from_secs(10))]
 #[tokio::test]
 async fn text_query_with_restrictions_no_index_serves_is_rejected(
-    #[values(TextSearch::Bm25)] search: TextSearch,
+    #[values(TextSearch::Bm25, TextSearch::Like)] search: TextSearch,
     #[case] restrictions: Vec<PostIndexAnnRestriction>,
     #[case] allow_filtering: bool,
 ) {
@@ -1129,7 +1136,7 @@ async fn text_query_with_restrictions_no_index_serves_is_rejected(
 #[timeout(Duration::from_secs(10))]
 #[tokio::test]
 async fn text_query_with_routing_disabled_is_rejected_by_index_not_serving_restrictions(
-    #[values(TextSearch::Bm25)] search: TextSearch,
+    #[values(TextSearch::Bm25, TextSearch::Like)] search: TextSearch,
 ) {
     crate::enable_tracing();
     let (client, _keep, local, global) = setup_local_and_global_text(search).await;

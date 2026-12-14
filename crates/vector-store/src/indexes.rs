@@ -173,10 +173,6 @@ impl<I, D> IndexEntry<I, D> {
     pub(crate) fn set_status(&mut self, status: IndexStatus) {
         self.status = status;
     }
-
-    pub(crate) fn primary_key_columns(&self) -> &NonemptyArc<ColumnName> {
-        &self.primary_key_columns
-    }
 }
 
 impl VsIndexEntry {
@@ -572,6 +568,22 @@ impl Indexes {
     ) -> BestIndexState<FtsIndex, FtsIndexData> {
         self.best_index_in(
             &self.fts_entries,
+            key,
+            equality_columns,
+            range_columns,
+            routing,
+        )
+    }
+
+    pub(crate) fn best_pattern_index(
+        &self,
+        key: &IndexKey,
+        equality_columns: &[ColumnName],
+        range_columns: &[ColumnName],
+        routing: bool,
+    ) -> BestIndexState<PatternIndex, PatternIndexData> {
+        self.best_index_in(
+            &self.pattern_entries,
             key,
             equality_columns,
             range_columns,
