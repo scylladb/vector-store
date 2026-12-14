@@ -535,8 +535,13 @@ pub struct PostIndexHighlightResponse {
 pub struct PostIndexLikeRequest {
     /// The text pattern to search for.
     pub pattern: String,
+    /// Restrictions of the query. A pattern index answers only a query without restrictions.
+    pub filter: Option<PostIndexAnnFilter>,
     #[serde(default)]
     pub limit: Limit,
+    /// By default, the query may be routed to a different pattern index on the same column. Set to `false` to force the query to be served by exactly the index named in the URL.
+    #[serde(default = "default_routing")]
+    pub routing: bool,
 }
 
 #[derive(serde::Deserialize, serde::Serialize, utoipa::ToSchema)]

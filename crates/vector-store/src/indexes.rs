@@ -143,10 +143,6 @@ impl<I, D> IndexEntry<I, D> {
         self.db_index.clone()
     }
 
-    pub(crate) fn primary_key_columns(&self) -> &NonemptyArc<ColumnName> {
-        &self.primary_key_columns
-    }
-
     pub(crate) fn progress(&self) -> Progress {
         self.progress
     }
@@ -330,6 +326,14 @@ impl PatternIndexEntry {
 
     pub(crate) fn options(&self) -> &crate::IndexOptionsPattern {
         &self.data.options
+    }
+
+    /// Only a global index serves a query, and only one without restrictions.
+    fn serves(&self, restrictions: &TextRestrictions) -> bool {
+        matches!(
+            (&self.partitioning, restrictions),
+            (DbIndexPartitioning::Global, TextRestrictions::None)
+        )
     }
 }
 
@@ -622,6 +626,19 @@ impl Indexes {
         routing: bool,
     ) -> BestIndexState<BestTextIndex<FtsIndex>> {
         self.fts
+            .best(key, routing, |entry| {
+                entry.serves(restrictions).then_some(())
+            })
+            .map(|(key, entry, ())| BestTextIndex::new(key, entry))
+    }
+
+    pub(crate) fn best_pattern_index(
+        &self,
+        key: &IndexKey,
+        restrictions: &TextRestrictions,
+        routing: bool,
+    ) -> BestIndexState<BestTextIndex<PatternIndex>> {
+        self.pattern
             .best(key, routing, |entry| {
                 entry.serves(restrictions).then_some(())
             })

@@ -497,7 +497,7 @@
         "tags": [
           "scylla-vector-store-index"
         ],
-        "description": "Performs a LIKE 'pattern' search query against the specified index. Returns primary keys of the documents matched to the provided pattern. The pattern rules are the same as the LIKE operator in ScyllaDB: '%' and '_' are wildcards, '\\' is the escape character, and matching is case-sensitive unless the index was created with 'case_sensitive' set to false. The maximum number of results is controlled by the optional 'limit' parameter in the payload. If TLS is enabled on the server, clients must connect using a HTTPS protocol.",
+        "description": "Performs a LIKE 'pattern' search query against the specified index. Returns primary keys of the documents matched to the provided pattern. The pattern rules are the same as the LIKE operator in ScyllaDB: '%' and '_' are wildcards, '\\' is the escape character, and matching is case-sensitive unless the index was created with 'case_sensitive' set to false. The maximum number of results is controlled by the optional 'limit' parameter in the payload. By default the query is answered by the newest pattern index on the same column. A pattern index does not serve a query with restrictions. If TLS is enabled on the server, clients must connect using a HTTPS protocol.",
         "operationId": "post_index_like",
         "parameters": [
           {
@@ -541,7 +541,7 @@
             }
           },
           "400": {
-            "description": "Bad request. Possible causes: malformed input, or missing required fields.",
+            "description": "Bad request. Possible causes: malformed input, missing required fields, or a query with restrictions.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1480,12 +1480,27 @@
           "pattern"
         ],
         "properties": {
+          "filter": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PostIndexAnnFilter",
+                "description": "Restrictions of the query. A pattern index answers only a query without restrictions."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "limit": {
             "$ref": "#/components/schemas/Limit"
           },
           "pattern": {
             "type": "string",
             "description": "The text pattern to search for."
+          },
+          "routing": {
+            "type": "boolean",
+            "description": "By default, the query may be routed to a different pattern index on the same column. Set to `false` to force the query to be served by exactly the index named in the URL."
           }
         }
       },
