@@ -86,6 +86,9 @@ pub(crate) struct IndexEntry<I, D = ()> {
     status: IndexStatus,
     progress: Progress,
     primary_key_columns: NonemptyArc<ColumnName>,
+    routing_group: RoutingGroupKey,
+    partitioning: DbIndexPartitioning,
+    version: IndexVersion,
     data: D,
 }
 
@@ -105,11 +108,8 @@ pub(crate) type PatternIndexEntry = IndexEntry<PatternIndex, PatternIndexData>;
 
 #[derive(Debug)]
 pub(crate) struct VsIndexData {
-    routing_group: RoutingGroupKey,
-    partitioning: DbIndexPartitioning,
     filtering_columns: NonemptyArc<ColumnName>,
     table_columns: Arc<HashMap<ColumnName, NativeType>>,
-    version: IndexVersion,
     options: crate::IndexOptionsVs,
 }
 
@@ -132,6 +132,10 @@ impl<I, D> IndexEntry<I, D> {
         self.db_index.clone()
     }
 
+    pub(crate) fn primary_key_columns(&self) -> &NonemptyArc<ColumnName> {
+        &self.primary_key_columns
+    }
+
     pub(crate) fn progress(&self) -> Progress {
         self.progress
     }
@@ -146,10 +150,6 @@ impl<I, D> IndexEntry<I, D> {
 
     pub(crate) fn set_status(&mut self, status: IndexStatus) {
         self.status = status;
-    }
-
-    pub(crate) fn primary_key_columns(&self) -> &NonemptyArc<ColumnName> {
-        &self.primary_key_columns
     }
 }
 
@@ -184,12 +184,12 @@ impl VsIndexEntry {
             status: IndexStatus::Initializing,
             progress,
             primary_key_columns: metadata.primary_key_columns,
+            routing_group,
+            partitioning: metadata.partitioning,
+            version: metadata.version,
             data: VsIndexData {
-                routing_group,
-                partitioning: metadata.partitioning,
                 filtering_columns,
                 table_columns,
-                version: metadata.version,
                 options,
             },
         })
@@ -221,7 +221,7 @@ impl VsIndexEntry {
             return None;
         }
 
-        match &self.data.partitioning {
+        match &self.partitioning {
             DbIndexPartitioning::Global => {
                 let uncovered = equality_columns.len() + range_columns.len();
                 Some(if uncovered == 0 {
@@ -253,6 +253,7 @@ impl FtsIndexEntry {
         monitor: mpsc::Sender<MonitorItems>,
         db_index: mpsc::Sender<DbIndex>,
     ) -> anyhow::Result<Self> {
+        let routing_group = RoutingGroupKey::from(&metadata);
         let options = *metadata.fts().ok_or_else(|| {
             anyhow::anyhow!("add_index_fts must be called with a fulltext-search index")
         })?;
@@ -264,6 +265,9 @@ impl FtsIndexEntry {
             status: IndexStatus::Initializing,
             progress,
             primary_key_columns: metadata.primary_key_columns,
+            routing_group,
+            partitioning: metadata.partitioning,
+            version: metadata.version,
             data: FtsIndexData { options },
         })
     }
@@ -280,6 +284,7 @@ impl PatternIndexEntry {
         monitor: mpsc::Sender<MonitorItems>,
         db_index: mpsc::Sender<DbIndex>,
     ) -> anyhow::Result<Self> {
+        let routing_group = RoutingGroupKey::from(&metadata);
         let options = *metadata.pattern().ok_or_else(|| {
             anyhow::anyhow!("PatternIndexEntry::new must be called with a pattern index")
         })?;
@@ -291,6 +296,9 @@ impl PatternIndexEntry {
             status: IndexStatus::Initializing,
             progress,
             primary_key_columns: metadata.primary_key_columns,
+            routing_group,
+            partitioning: metadata.partitioning,
+            version: metadata.version,
             data: PatternIndexData { options },
         })
     }
@@ -300,8 +308,8 @@ impl PatternIndexEntry {
     }
 }
 
-/// Result of routing an ANN query to the best matching VS index.
-pub(crate) enum BestIndexState {
+/// Result of routing a query to the best matching index of its kind.
+pub(crate) enum BestIndexState<T> {
     /// The requested index does not exist at all.
     NotFound,
     /// The requested index exists but no serving candidate was found.
@@ -309,14 +317,27 @@ pub(crate) enum BestIndexState {
     /// Serving candidates exist but none can handle a query with the given restrictions
     NoMatchingIndex,
     /// A serving candidate was found.
-    Serving {
-        key: IndexKey,
-        index: mpsc::Sender<VsIndexSearch>,
-        primary_key_columns: NonemptyArc<ColumnName>,
-        filtering_columns: NonemptyArc<ColumnName>,
-        table_columns: Arc<HashMap<ColumnName, NativeType>>,
-        needs_filtering: NeedsFiltering,
-    },
+    Serving(T),
+}
+
+impl<T> BestIndexState<T> {
+    fn map<U>(self, f: impl FnOnce(T) -> U) -> BestIndexState<U> {
+        match self {
+            BestIndexState::NotFound => BestIndexState::NotFound,
+            BestIndexState::NotServing(progress) => BestIndexState::NotServing(progress),
+            BestIndexState::NoMatchingIndex => BestIndexState::NoMatchingIndex,
+            BestIndexState::Serving(serving) => BestIndexState::Serving(f(serving)),
+        }
+    }
+}
+
+pub(crate) struct BestVsIndex {
+    pub(crate) key: IndexKey,
+    pub(crate) index: mpsc::Sender<VsIndexSearch>,
+    pub(crate) primary_key_columns: NonemptyArc<ColumnName>,
+    pub(crate) filtering_columns: NonemptyArc<ColumnName>,
+    pub(crate) table_columns: Arc<HashMap<ColumnName, NativeType>>,
+    pub(crate) needs_filtering: NeedsFiltering,
 }
 
 /// An index present in the schema that Vector Store skipped at discovery.
@@ -326,85 +347,181 @@ pub(crate) struct UnsupportedIndexEntry {
     pub(crate) reason: String,
 }
 
-/// Storage for all active indexes and map of routing group to the set of index keys that belong to it.
+/// Indexes of one kind and a map of routing group to the keys of the indexes that belong to it.
+///
+/// Each kind has its own groups, so a query is never routed to an index of another kind
+/// on the same column.
+struct IndexGroups<I, D> {
+    entries: HashMap<IndexKey, IndexEntry<I, D>>,
+    routing: HashMap<RoutingGroupKey, Vec<IndexKey>>,
+}
+
+impl<I, D: std::fmt::Debug> std::fmt::Debug for IndexGroups<I, D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IndexGroups")
+            .field("entries", &self.entries)
+            .field("routing", &self.routing)
+            .finish()
+    }
+}
+
+impl<I, D> IndexGroups<I, D> {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            routing: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, key: IndexKey, entry: IndexEntry<I, D>) {
+        let routing_group = entry.routing_group.clone();
+        self.entries.insert(key.clone(), entry);
+        self.routing.entry(routing_group).or_default().push(key);
+    }
+
+    fn remove(&mut self, key: &IndexKey) -> bool {
+        let Some(entry) = self.entries.remove(key) else {
+            return false;
+        };
+        if let Entry::Occupied(mut e) = self.routing.entry(entry.routing_group) {
+            e.get_mut().retain(|k| k != key);
+            if e.get().is_empty() {
+                e.remove();
+            }
+        }
+        true
+    }
+
+    /// Determines the index to route a query to, given a requested `IndexKey`.
+    ///
+    /// When `routing` is `true`, ensures queries are routed to the most
+    /// up-to-date and best-matching index by applying the following logic:
+    ///
+    /// 1. Returns `NotFound` if the requested index key does not exist.
+    /// 2. Identifies all candidate indexes within the same routing group
+    ///    (i.e., sharing the same keyspace, table, and target column).
+    /// 3. Filters out candidates for which `score` returns `None` (invalid).
+    /// 4. Narrows down the remaining candidates to those that are actively serving.
+    /// 5. Picks the candidate with the highest score, breaking ties by
+    ///    the newest `IndexVersion`.
+    /// 6. Returns `NotServing` if no candidate meets the criteria.
+    ///
+    /// When `routing` is `false`, the only candidate considered is the
+    /// requested index itself - the query is served by exactly the named
+    /// index, or not at all.
+    fn best<'a, S: Ord>(
+        &'a self,
+        key: &'a IndexKey,
+        routing: bool,
+        score: impl Fn(&IndexEntry<I, D>) -> Option<S>,
+    ) -> BestIndexState<(&'a IndexKey, &'a IndexEntry<I, D>, S)> {
+        let Some(requested_entry) = self.entries.get(key) else {
+            return BestIndexState::NotFound;
+        };
+        let candidates: &[IndexKey] = if routing {
+            self.routing
+                .get(&requested_entry.routing_group)
+                .expect("routing must contain group for every index in entries")
+        } else {
+            std::slice::from_ref(key)
+        };
+
+        let routed = candidates
+            .iter()
+            .filter_map(|key| self.entries.get(key).map(|entry| (key, entry)))
+            .filter(|(_, entry)| entry.status == IndexStatus::Serving)
+            .filter_map(|(key, entry)| score(entry).map(|score| (key, entry, score)))
+            .max_by(|(_, entry_a, score_a), (_, entry_b, score_b)| {
+                score_a
+                    .cmp(score_b)
+                    .then_with(|| entry_a.version.cmp(&entry_b.version))
+            });
+
+        match routed {
+            Some(routed) => {
+                if routed.0 != key {
+                    debug!("routing index request from {key} to {}", routed.0);
+                }
+                BestIndexState::Serving(routed)
+            }
+            None => {
+                let has_serving = candidates
+                    .iter()
+                    .filter_map(|key| self.entries.get(key))
+                    .any(|entry| entry.status == IndexStatus::Serving);
+                if has_serving {
+                    BestIndexState::NoMatchingIndex
+                } else {
+                    BestIndexState::NotServing(requested_entry.progress)
+                }
+            }
+        }
+    }
+}
+
+/// Storage for all active indexes.
 #[derive(Debug)]
 pub(crate) struct Indexes {
-    vs_entries: HashMap<IndexKey, VsIndexEntry>,
-    vs_routing: HashMap<RoutingGroupKey, Vec<IndexKey>>,
-    fts_entries: HashMap<IndexKey, FtsIndexEntry>,
-    pattern_entries: HashMap<IndexKey, PatternIndexEntry>,
+    vs: IndexGroups<VsIndexSearch, VsIndexData>,
+    fts: IndexGroups<FtsIndex, FtsIndexData>,
+    pattern: IndexGroups<PatternIndex, PatternIndexData>,
     unsupported: HashMap<IndexKey, UnsupportedIndexEntry>,
 }
 
 impl Indexes {
     pub(crate) fn new() -> Self {
         Self {
-            vs_entries: HashMap::new(),
-            vs_routing: HashMap::new(),
-            fts_entries: HashMap::new(),
-            pattern_entries: HashMap::new(),
+            vs: IndexGroups::new(),
+            fts: IndexGroups::new(),
+            pattern: IndexGroups::new(),
             unsupported: HashMap::new(),
         }
     }
 
     pub(crate) fn get_vs(&self, key: &IndexKey) -> Option<&VsIndexEntry> {
-        self.vs_entries.get(key)
+        self.vs.entries.get(key)
     }
 
     pub(crate) fn get_vs_mut(&mut self, key: &IndexKey) -> Option<&mut VsIndexEntry> {
-        self.vs_entries.get_mut(key)
+        self.vs.entries.get_mut(key)
     }
 
     pub(crate) fn get_fts(&self, key: &IndexKey) -> Option<&FtsIndexEntry> {
-        self.fts_entries.get(key)
+        self.fts.entries.get(key)
     }
 
     pub(crate) fn get_fts_mut(&mut self, key: &IndexKey) -> Option<&mut FtsIndexEntry> {
-        self.fts_entries.get_mut(key)
+        self.fts.entries.get_mut(key)
     }
 
     pub(crate) fn get_pattern(&self, key: &IndexKey) -> Option<&PatternIndexEntry> {
-        self.pattern_entries.get(key)
+        self.pattern.entries.get(key)
     }
 
     pub(crate) fn get_pattern_mut(&mut self, key: &IndexKey) -> Option<&mut PatternIndexEntry> {
-        self.pattern_entries.get_mut(key)
+        self.pattern.entries.get_mut(key)
     }
 
     pub(crate) fn contains_key(&self, key: &IndexKey) -> bool {
-        self.vs_entries.contains_key(key)
-            || self.fts_entries.contains_key(key)
-            || self.pattern_entries.contains_key(key)
+        self.vs.entries.contains_key(key)
+            || self.fts.entries.contains_key(key)
+            || self.pattern.entries.contains_key(key)
     }
 
     pub(crate) fn insert_vs(&mut self, key: IndexKey, entry: VsIndexEntry) {
-        let routing_group = entry.data.routing_group.clone();
-        self.vs_entries.insert(key.clone(), entry);
-        self.vs_routing.entry(routing_group).or_default().push(key);
+        self.vs.insert(key, entry);
     }
 
     pub(crate) fn insert_fts(&mut self, key: IndexKey, entry: FtsIndexEntry) {
-        self.fts_entries.insert(key, entry);
+        self.fts.insert(key, entry);
     }
 
     pub(crate) fn insert_pattern(&mut self, key: IndexKey, entry: PatternIndexEntry) {
-        self.pattern_entries.insert(key, entry);
+        self.pattern.insert(key, entry);
     }
 
     pub(crate) fn remove(&mut self, key: &IndexKey) -> bool {
-        if let Some(entry) = self.vs_entries.remove(key) {
-            if let Entry::Occupied(mut e) = self.vs_routing.entry(entry.data.routing_group) {
-                e.get_mut().retain(|k| k != key);
-                if e.get().is_empty() {
-                    e.remove();
-                }
-            }
-            true
-        } else if self.fts_entries.remove(key).is_some() {
-            true
-        } else {
-            self.pattern_entries.remove(key).is_some()
-        }
+        self.vs.remove(key) || self.fts.remove(key) || self.pattern.remove(key)
     }
 
     pub(crate) fn get_unsupported(&self, key: &IndexKey) -> Option<&UnsupportedIndexEntry> {
@@ -419,15 +536,15 @@ impl Indexes {
     }
 
     pub(crate) fn iter_vs(&self) -> impl Iterator<Item = (&IndexKey, &VsIndexEntry)> {
-        self.vs_entries.iter()
+        self.vs.entries.iter()
     }
 
     pub(crate) fn iter_fts(&self) -> impl Iterator<Item = (&IndexKey, &FtsIndexEntry)> {
-        self.fts_entries.iter()
+        self.fts.entries.iter()
     }
 
     pub(crate) fn iter_pattern(&self) -> impl Iterator<Item = (&IndexKey, &PatternIndexEntry)> {
-        self.pattern_entries.iter()
+        self.pattern.entries.iter()
     }
 
     pub(crate) fn iter_unsupported(
@@ -436,84 +553,24 @@ impl Indexes {
         self.unsupported.iter()
     }
 
-    /// Determines the index to route a query to, given a requested `IndexKey`.
-    ///
-    /// When `routing` is `true`, ensures queries are routed to the most
-    /// up-to-date and best-matching index by applying the following logic:
-    ///
-    /// 1. Returns `NotFound` if the requested index key does not exist.
-    /// 2. Identifies all candidate indexes within the same routing group
-    ///    (i.e., sharing the same keyspace, table, and target column).
-    /// 3. Filters out candidates whose `score_index` returns `None` (invalid).
-    /// 4. Narrows down the remaining candidates to those that are actively serving.
-    /// 5. Picks the candidate with the highest score, breaking ties by
-    ///    the newest `IndexVersion`.
-    /// 6. Returns `NotServing` if no candidate meets the criteria.
-    ///
-    /// When `routing` is `false`, the only candidate considered is the
-    /// requested index itself - the query is served by exactly the named
-    /// index, or not at all.
     pub(crate) fn best_index(
         &self,
         key: &IndexKey,
         equality_columns: &[ColumnName],
         range_columns: &[ColumnName],
         routing: bool,
-    ) -> BestIndexState {
-        let Some(requested_entry) = self.vs_entries.get(key) else {
-            return BestIndexState::NotFound;
-        };
-        let candidates: &[IndexKey] = if routing {
-            self.vs_routing
-                .get(&requested_entry.data.routing_group)
-                .expect("routing_map must contain group for every index in indexes")
-        } else {
-            std::slice::from_ref(key)
-        };
-
-        let routed_key = candidates
-            .iter()
-            .filter_map(|key| self.vs_entries.get(key).map(|entry| (key, entry)))
-            .filter(|(_, entry)| entry.status == IndexStatus::Serving)
-            .filter_map(|(key, entry)| {
-                entry
-                    .score_index(equality_columns, range_columns)
-                    .map(|score| (key, score, &entry.data.version))
+    ) -> BestIndexState<BestVsIndex> {
+        self.vs
+            .best(key, routing, |entry| {
+                entry.score_index(equality_columns, range_columns)
             })
-            .max_by(|(_, score_a, version_a), (_, score_b, version_b)| {
-                score_a.cmp(score_b).then_with(|| version_a.cmp(version_b))
+            .map(|(key, entry, needs_filtering)| BestVsIndex {
+                key: key.clone(),
+                index: entry.index.clone(),
+                primary_key_columns: entry.primary_key_columns.clone(),
+                filtering_columns: entry.data.filtering_columns.clone(),
+                table_columns: Arc::clone(&entry.data.table_columns),
+                needs_filtering,
             })
-            .map(|(k, score, _)| (k, score));
-
-        match routed_key {
-            Some((routed_key, needs_filtering)) => {
-                let routed_entry = self
-                    .vs_entries
-                    .get(routed_key)
-                    .expect("routed key must exist");
-                if routed_key != key {
-                    debug!("routing index request from {key} to {routed_key}");
-                }
-                BestIndexState::Serving {
-                    key: routed_key.clone(),
-                    index: routed_entry.index.clone(),
-                    primary_key_columns: routed_entry.primary_key_columns.clone(),
-                    filtering_columns: routed_entry.data.filtering_columns.clone(),
-                    table_columns: Arc::clone(&routed_entry.data.table_columns),
-                    needs_filtering: needs_filtering.clone(),
-                }
-            }
-            None => {
-                let has_serving = candidates
-                    .iter()
-                    .filter_map(|key| self.vs_entries.get(key))
-                    .any(|entry| entry.status == IndexStatus::Serving);
-                if has_serving {
-                    BestIndexState::NoMatchingIndex
-                } else {
-                    BestIndexState::NotServing(requested_entry.progress)
-                }
-            }
-        }
     }
 }

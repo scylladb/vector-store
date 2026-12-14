@@ -809,14 +809,14 @@ async fn post_index_ann(
         );
         let (routed_key, index, primary_key_columns, filtering_columns, table_columns) =
             match best_index_state {
-            indexes::BestIndexState::Serving {
+            indexes::BestIndexState::Serving(indexes::BestVsIndex {
                 key: routed_key,
                 index,
                 needs_filtering,
                 primary_key_columns,
                 filtering_columns,
                 table_columns,
-            } => {
+            }) => {
                 if matches!(needs_filtering, indexes::NeedsFiltering::Yes(_)) && !allow_filtering {
                     timer.observe_duration();
 
