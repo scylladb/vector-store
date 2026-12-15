@@ -1048,6 +1048,7 @@ pub async fn run(
         internals.clone(),
         config_rx,
         db_driver,
+        memory.clone(),
         Arc::clone(&metrics),
     )
     .await?;
@@ -1056,7 +1057,7 @@ pub async fn run(
     let indexes = Arc::new(RwLock::new(Indexes::new()));
     let fts_index_factory =
         fts_index::new_fts_index_factory_tantivy(worker.clone(), memory.clone());
-    let pattern_index_factory = pattern_index::new_factory_tantivy(worker, memory);
+    let pattern_index_factory = pattern_index::new_factory_tantivy(worker, memory.clone());
     let engine = engine::new(
         db_actor,
         engine::IndexFactories {
@@ -1068,6 +1069,7 @@ pub async fn run(
         metrics.clone(),
         Arc::clone(&indexes),
         config_receivers.config,
+        memory,
     )
     .await?;
     metrics::spawn_refresh(Arc::clone(&metrics), engine.downgrade());

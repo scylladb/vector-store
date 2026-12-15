@@ -19,6 +19,7 @@ use crate::fts_index::FtsIndexConfiguration;
 use crate::fts_index::FtsIndexFactory;
 use crate::indexes::Indexes;
 use crate::indexes::UnsupportedIndexEntry;
+use crate::memory::Memory;
 use crate::monitor_indexes;
 use crate::monitor_items;
 use crate::node_state::NodeState;
@@ -150,6 +151,7 @@ pub(crate) async fn new(
     metrics: Arc<Metrics>,
     indexes: Arc<RwLock<Indexes>>,
     config_rx: watch::Receiver<Arc<Config>>,
+    memory: mpsc::Sender<Memory>,
 ) -> anyhow::Result<mpsc::Sender<Engine>> {
     let (tx, mut rx) = mpsc::channel(perf::channel_size().into());
 
@@ -182,6 +184,7 @@ pub(crate) async fn new(
                                     metadata,
                                     tx,
                                     &db,
+                                    memory.clone(),
                                     &index_factories,
                                     &indexes,
                                     metrics.clone(),
@@ -250,6 +253,7 @@ async fn add_index(
     metadata: IndexMetadata,
     tx: oneshot::Sender<AddIndexR>,
     db: &mpsc::Sender<Db>,
+    memory: mpsc::Sender<Memory>,
     index_factories: &IndexFactories,
     indexes: &RwLock<Indexes>,
     metrics: Arc<Metrics>,
@@ -291,6 +295,7 @@ async fn add_index(
         embeddings_stream,
         metrics,
         db_index,
+        memory,
         indexes,
         index_factories,
         metadata,
@@ -320,6 +325,7 @@ struct AddIndexContext<'a> {
     embeddings_stream: mpsc::Receiver<(crate::DbIndexedRow, crate::ShippingLabel)>,
     metrics: Arc<Metrics>,
     db_index: mpsc::Sender<DbIndex>,
+    memory: mpsc::Sender<Memory>,
     indexes: &'a RwLock<Indexes>,
     index_factories: &'a IndexFactories,
     metadata: IndexMetadata,
@@ -349,6 +355,7 @@ async fn add_index_vs(ctx: AddIndexContext<'_>) -> anyhow::Result<()> {
         ctx.table,
         ctx.embeddings_stream,
         vs_modify,
+        ctx.memory,
         ctx.metrics,
     )
     .await?;
@@ -378,6 +385,7 @@ async fn add_index_fts(ctx: AddIndexContext<'_>) -> anyhow::Result<()> {
         ctx.table,
         ctx.embeddings_stream,
         fts_sender.clone(),
+        ctx.memory,
         ctx.metrics,
     )
     .await?;
@@ -407,6 +415,7 @@ async fn add_index_pattern(ctx: AddIndexContext<'_>) -> anyhow::Result<()> {
         ctx.table,
         ctx.embeddings_stream,
         pattern_sender.clone(),
+        ctx.memory,
         ctx.metrics,
     )
     .await?;

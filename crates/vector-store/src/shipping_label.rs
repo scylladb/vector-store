@@ -350,13 +350,13 @@ impl ShippingLabel {
     }
 
     #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        matches!(self.0.info, Info::Empty)
+    pub(crate) fn is_add_vector(&self) -> bool {
+        matches!(self.0.info, Info::AddVector(_))
     }
 
     #[cfg(test)]
-    pub(crate) fn is_fullscan(&self) -> bool {
-        matches!(self.0.info, Info::Fullscan(_))
+    pub(crate) fn is_remove_value(&self) -> bool {
+        matches!(self.0.info, Info::RemoveValue(_))
     }
 
     #[cfg(any(test, feature = "test-utils"))]

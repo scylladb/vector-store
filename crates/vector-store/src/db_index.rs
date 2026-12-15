@@ -30,6 +30,7 @@ use crate::db_fetch::DbFetchExt;
 use crate::db_value::DbValue;
 use crate::internals::Internals;
 use crate::invariant_key::InvariantKey;
+use crate::memory::Memory;
 use crate::node_state::Event;
 use crate::node_state::NodeState;
 use crate::node_state::NodeStateExt;
@@ -229,6 +230,7 @@ pub(crate) async fn new<T: DbDriver>(
     metadata: IndexMetadata,
     node_state: mpsc::Sender<NodeState>,
     internals: mpsc::Sender<Internals>,
+    memory: mpsc::Sender<Memory>,
     metrics: Arc<Metrics>,
     cdc_error_notify: Arc<Notify>,
 ) -> anyhow::Result<(
@@ -252,6 +254,7 @@ pub(crate) async fn new<T: DbDriver>(
         db_session.clone(),
         &metadata,
         tx_embeddings.clone(),
+        memory,
     )
     .await?;
 

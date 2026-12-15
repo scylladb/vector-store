@@ -16,6 +16,9 @@ use crate::Timestamped;
 use crate::Vector;
 use crate::fts_index::FtsIndex;
 use crate::fts_index::FtsIndexExt;
+use crate::memory::Allocate;
+use crate::memory::Memory;
+use crate::memory::MemoryExt;
 use crate::metrics::OP_INSERT;
 use crate::metrics::OP_REMOVE;
 use crate::metrics::OP_UPDATE;
@@ -34,11 +37,14 @@ use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::RwLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::mpsc::Sender;
+use tokio::sync::watch;
 use tokio::time;
 use tracing::Instrument;
 use tracing::debug;
@@ -262,8 +268,12 @@ impl InFlight {
         index: &T,
         partition_id: PartitionId,
         primary_id: PrimaryId,
+        index_closed: impl Fn() -> bool,
     ) {
         while self.ids.contains(&(partition_id, primary_id)) {
+            if index_closed() {
+                break;
+            }
             index.commit().await;
             const TIMEOUT_PROCESSING: Duration = Duration::from_millis(1);
             match time::timeout(TIMEOUT_PROCESSING, self.rx.recv()).await {
@@ -289,9 +299,49 @@ impl ReserveRetry {
         (rx, Self { semaphore, tx })
     }
 
-    async fn reserve(&self) -> Option<Retry> {
-        let permit = Arc::clone(&self.semaphore).acquire_owned().await.ok()?;
-        Some(Retry::new(permit, self.tx.downgrade()))
+    async fn reserve(&self, index_closed: impl Fn() -> bool) -> Option<Retry> {
+        loop {
+            if index_closed() {
+                return None;
+            }
+            const TIMEOUT_PROCESSING: Duration = Duration::from_millis(100);
+            match time::timeout(
+                TIMEOUT_PROCESSING,
+                Arc::clone(&self.semaphore).acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => return Some(Retry::new(permit, self.tx.downgrade())),
+                Ok(Err(_)) => return None,
+                Err(_) => {}
+            }
+        }
+    }
+}
+
+struct MemoryAllocate {
+    allocate: AtomicBool,
+    rx: watch::Receiver<Allocate>,
+}
+
+impl MemoryAllocate {
+    async fn new(memory: mpsc::Sender<Memory>) -> Self {
+        Self {
+            allocate: AtomicBool::new(true),
+            rx: memory.subscribe_allocate().await,
+        }
+    }
+
+    fn cannot(&self) -> bool {
+        let allocate = *self.rx.borrow();
+        if allocate == Allocate::Cannot {
+            if self.allocate.swap(false, Ordering::Relaxed) {
+                error!("Unable to process: not enough memory to reserve more space");
+            }
+            return true;
+        }
+        self.allocate.store(true, Ordering::Relaxed);
+        false
     }
 }
 
@@ -300,17 +350,28 @@ pub(crate) async fn new<T>(
     table: Arc<RwLock<impl TableModify + Send + Sync + 'static>>,
     mut db_rows: Receiver<(DbIndexedRow, ShippingLabel)>,
     index: mpsc::Sender<T>,
+    memory: mpsc::Sender<Memory>,
     metrics: Arc<Metrics>,
 ) -> anyhow::Result<Sender<MonitorItems>>
 where
     T: Send + 'static,
     mpsc::Sender<T>: IndexDispatch,
 {
+    const SLEEP_DURATION: Duration = Duration::from_millis(100);
     let (mut rx_retry, reserve_retry) = ReserveRetry::new(index.mutations_in_flow().await?);
+    let memory_allocate = Arc::new(MemoryAllocate::new(memory).await);
     tokio::spawn({
+        let memory_allocate = Arc::clone(&memory_allocate);
         let index = index.clone();
         async move {
-            while let Some(shipping_label) = rx_retry.recv().await {
+            'receive: while let Some(shipping_label) = rx_retry.recv().await {
+                while memory_allocate.cannot() {
+                    time::sleep(SLEEP_DURATION).await;
+                    if rx_retry.is_closed() {
+                        shipping_label.commit();
+                        break 'receive;
+                    }
+                }
                 if process_label(shipping_label, &index).await.is_dead() {
                     error!("Index disappeared while processing a retry");
                     break;
@@ -332,12 +393,19 @@ where
             debug!("starting");
             let mut in_flight = InFlight::new();
 
-            while !rx.is_closed() {
+            'receive: while !rx.is_closed() {
                 tokio::select! {
                     db_row = db_rows.recv() => {
                         let Some((db_row, shipping_label)) = db_row else {
                             break;
                         };
+                        let index_closed = || rx.is_closed() || db_rows.is_closed();
+                        while memory_allocate.cannot() {
+                            time::sleep(SLEEP_DURATION).await;
+                            if index_closed() {
+                                break 'receive;
+                            }
+                        }
                         // The index drops the guard once it has applied the change: only then may a
                         // refresh of the gauges count it.
                         let shipping_label = shipping_label.marking(dirty.clone());
@@ -349,8 +417,8 @@ where
                         if operations.is_empty() {
                             shipping_label.commit();
                         } else {
-                            if process_operations(operations, &index, &mut in_flight, shipping_label, &reserve_retry, &metrics, &key).await.is_dead() {
-                                error!("Index for {key:?} disappeared while processing a row");
+                            if process_operations(operations, &index, &mut in_flight, index_closed, shipping_label, &reserve_retry, &metrics, &key).await.is_dead() {
+                                error!("Index disappeared while processing a row");
                                 break;
                             }
                         }
@@ -362,7 +430,7 @@ where
 
             debug!("finished");
         }
-        .instrument(error_span!("monitor items", "{key_for_span}")),
+        .instrument(error_span!("monitor_items", "{key_for_span}")),
     ));
     Ok(tx)
 }
@@ -399,10 +467,12 @@ fn delete(
         .unwrap_or_default()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn process_operations<I: IndexDispatch>(
     operations: Vec<Operation>,
     index: &I,
     in_flight: &mut InFlight,
+    index_closed: impl Fn() -> bool,
     mut shipping_label: ShippingLabel,
     reserve_retry: &ReserveRetry,
     metrics: &Metrics,
@@ -418,7 +488,7 @@ async fn process_operations<I: IndexDispatch>(
             } => {
                 let op_label = if is_update { OP_UPDATE } else { OP_INSERT };
 
-                let Some(retry) = reserve_retry.reserve().await else {
+                let Some(retry) = reserve_retry.reserve(&index_closed).await else {
                     return IndexStatus::Dead;
                 };
                 let vector = Arc::new(vector);
@@ -460,7 +530,7 @@ async fn process_operations<I: IndexDispatch>(
             } => {
                 let op_label = if is_update { OP_UPDATE } else { OP_INSERT };
 
-                let Some(retry) = reserve_retry.reserve().await else {
+                let Some(retry) = reserve_retry.reserve(&index_closed).await else {
                     return IndexStatus::Dead;
                 };
                 let document = Arc::new(document);
@@ -498,9 +568,11 @@ async fn process_operations<I: IndexDispatch>(
                 primary_id,
                 partition_id,
             } => {
-                in_flight.wait(index, partition_id, primary_id).await;
+                in_flight
+                    .wait(index, partition_id, primary_id, &index_closed)
+                    .await;
 
-                let Some(retry) = reserve_retry.reserve().await else {
+                let Some(retry) = reserve_retry.reserve(&index_closed).await else {
                     return IndexStatus::Dead;
                 };
 
@@ -525,9 +597,11 @@ async fn process_operations<I: IndexDispatch>(
                 primary_id,
                 partition_id,
             } => {
-                in_flight.wait(index, partition_id, primary_id).await;
+                in_flight
+                    .wait(index, partition_id, primary_id, &index_closed)
+                    .await;
 
-                let Some(retry) = reserve_retry.reserve().await else {
+                let Some(retry) = reserve_retry.reserve(&index_closed).await else {
                     return IndexStatus::Dead;
                 };
 
@@ -651,10 +725,21 @@ mod tests {
         assert_eq!(dirty, std::slice::from_ref(index_key));
     }
 
+    fn memory_can_allocate() -> mpsc::Sender<Memory> {
+        let (_, allocate_rx) = watch::channel(Allocate::Can);
+        let (tx_memory, mut rx_memory) = mpsc::channel(1);
+        tokio::spawn(async move {
+            let Memory::SubscribeAllocate { tx } = rx_memory.recv().await.unwrap();
+            _ = tx.send(allocate_rx);
+        });
+        tx_memory
+    }
+
     #[tokio::test]
     async fn do_nothing_on_error() {
         let (tx_db_rows, rx_db_rows) = mpsc::channel(10);
         let (tx_index, mut rx_index) = mpsc::channel::<VsIndexModify>(10);
+        let tx_memory = memory_can_allocate();
         let metrics: Arc<Metrics> = Arc::new(Metrics::new());
         let table = Arc::new(RwLock::new(MockTableModify::new()));
         let index_key = IndexKey::new(&"vector".to_string().into(), &"store".to_string().into());
@@ -664,7 +749,8 @@ mod tests {
             Arc::clone(&table),
             rx_db_rows,
             tx_index,
-            Arc::clone(&metrics),
+            tx_memory,
+            metrics,
         ));
 
         let Some(VsIndexModify::MutationsInFlow { tx }) = rx_index.recv().await else {
@@ -706,6 +792,7 @@ mod tests {
     async fn add_vector_with_progress() {
         let (tx_db_rows, rx_db_rows) = mpsc::channel(10);
         let (tx_index, mut rx_index) = mpsc::channel::<VsIndexModify>(10);
+        let tx_memory = memory_can_allocate();
         let metrics: Arc<Metrics> = Arc::new(Metrics::new());
         let table = Arc::new(RwLock::new(MockTableModify::new()));
         let index_key = IndexKey::new(&"vector".to_string().into(), &"store".to_string().into());
@@ -715,6 +802,7 @@ mod tests {
             Arc::clone(&table),
             rx_db_rows,
             tx_index,
+            tx_memory,
             Arc::clone(&metrics),
         ));
 
@@ -773,7 +861,7 @@ mod tests {
         assert_eq!(primary_id, 2.into());
         assert_eq!(partition_id, 3.into());
         assert_eq!(embedding.as_ref(), &vec![4.].into());
-        assert!(shipping_label.is_fullscan());
+        assert!(shipping_label.is_add_vector());
 
         drop(tx_db_rows);
         assert!(rx_index.recv().await.is_none());
@@ -790,6 +878,7 @@ mod tests {
     async fn add_vector_with_cdc_progress() {
         let (tx_db_rows, rx_db_rows) = mpsc::channel(10);
         let (tx_index, mut rx_index) = mpsc::channel::<VsIndexModify>(10);
+        let tx_memory = memory_can_allocate();
         let metrics: Arc<Metrics> = Arc::new(Metrics::new());
         let table = Arc::new(RwLock::new(MockTableModify::new()));
         let index_key = IndexKey::new(&"vector".to_string().into(), &"store".to_string().into());
@@ -799,6 +888,7 @@ mod tests {
             Arc::clone(&table),
             rx_db_rows,
             tx_index,
+            tx_memory,
             Arc::clone(&metrics),
         ));
 
@@ -856,7 +946,7 @@ mod tests {
         assert_eq!(primary_id, 2.into());
         assert_eq!(partition_id, 3.into());
         assert_eq!(embedding.as_ref(), &vec![4.].into());
-        drop(shipping_label);
+        shipping_label.commit();
 
         drop(tx_db_rows);
         assert!(rx_index.recv().await.is_none());
@@ -872,6 +962,7 @@ mod tests {
     async fn update_vector() {
         let (tx_db_rows, rx_db_rows) = mpsc::channel(10);
         let (tx_index, mut rx_index) = mpsc::channel::<VsIndexModify>(10);
+        let tx_memory = memory_can_allocate();
         let metrics: Arc<Metrics> = Arc::new(Metrics::new());
         let table = Arc::new(RwLock::new(MockTableModify::new()));
         let index_key = IndexKey::new(&"vector".to_string().into(), &"store".to_string().into());
@@ -881,6 +972,7 @@ mod tests {
             Arc::clone(&table),
             rx_db_rows,
             tx_index,
+            tx_memory,
             Arc::clone(&metrics),
         ));
 
@@ -940,7 +1032,7 @@ mod tests {
         else {
             unreachable!();
         };
-        assert!(shipping_label.is_empty());
+        assert!(shipping_label.is_remove_value());
         assert_eq!(primary_id, 2.into());
         assert_eq!(partition_id, 3.into());
         let removal = shipping_label;
@@ -970,6 +1062,7 @@ mod tests {
     async fn remove_waits_for_add_of_same_row() {
         let (tx_db_rows, rx_db_rows) = mpsc::channel(10);
         let (tx_index, mut rx_index) = mpsc::channel::<VsIndexModify>(10);
+        let tx_memory = memory_can_allocate();
         let table = Arc::new(RwLock::new(MockTableModify::new()));
         let index_key = IndexKey::new(&"vector".to_string().into(), &"store".to_string().into());
 
@@ -978,6 +1071,7 @@ mod tests {
             Arc::clone(&table),
             rx_db_rows,
             tx_index,
+            tx_memory,
             Arc::new(Metrics::new()),
         ));
 
@@ -1049,6 +1143,7 @@ mod tests {
     async fn insert_and_update_in_single_batch() {
         let (tx_db_rows, rx_db_rows) = mpsc::channel(10);
         let (tx_index, mut rx_index) = mpsc::channel::<VsIndexModify>(10);
+        let tx_memory = memory_can_allocate();
         let metrics: Arc<Metrics> = Arc::new(Metrics::new());
         let table = Arc::new(RwLock::new(MockTableModify::new()));
         let index_key = IndexKey::new(&"vector".to_string().into(), &"store".to_string().into());
@@ -1058,6 +1153,7 @@ mod tests {
             Arc::clone(&table),
             rx_db_rows,
             tx_index,
+            tx_memory,
             Arc::clone(&metrics),
         ));
 
@@ -1141,7 +1237,7 @@ mod tests {
         else {
             unreachable!();
         };
-        assert!(shipping_label.is_empty());
+        assert!(shipping_label.is_remove_value());
         assert_eq!(primary_id, 3.into());
         assert_eq!(partition_id, 4.into());
         let removal = shipping_label;
@@ -1156,7 +1252,7 @@ mod tests {
         else {
             unreachable!();
         };
-        assert!(shipping_label.is_empty());
+        assert!(shipping_label.is_add_vector());
         assert_eq!(primary_id, 5.into());
         assert_eq!(partition_id, 4.into());
         assert_eq!(embedding.as_ref(), &vec![20.].into());
@@ -1174,6 +1270,7 @@ mod tests {
     async fn remove_vector_with_none_value() {
         let (tx_db_rows, rx_db_rows) = mpsc::channel(10);
         let (tx_index, mut rx_index) = mpsc::channel::<VsIndexModify>(10);
+        let tx_memory = memory_can_allocate();
         let metrics: Arc<Metrics> = Arc::new(Metrics::new());
         let table = Arc::new(RwLock::new(MockTableModify::new()));
         let index_key = IndexKey::new(&"vector".to_string().into(), &"store".to_string().into());
@@ -1183,6 +1280,7 @@ mod tests {
             Arc::clone(&table),
             rx_db_rows,
             tx_index,
+            tx_memory,
             Arc::clone(&metrics),
         ));
 
@@ -1222,13 +1320,14 @@ mod tests {
         let Some(VsIndexModify::RemoveVector {
             partition_id,
             primary_id,
-            ..
+            shipping_label,
         }) = rx_index.recv().await
         else {
             unreachable!();
         };
         assert_eq!(primary_id, 5.into());
         assert_eq!(partition_id, 6.into());
+        shipping_label.commit();
 
         drop(tx_db_rows);
         assert!(rx_index.recv().await.is_none());
@@ -1239,6 +1338,7 @@ mod tests {
     async fn remove_vector_with_delete() {
         let (tx_db_rows, rx_db_rows) = mpsc::channel(10);
         let (tx_index, mut rx_index) = mpsc::channel::<VsIndexModify>(10);
+        let tx_memory = memory_can_allocate();
         let metrics: Arc<Metrics> = Arc::new(Metrics::new());
         let table = Arc::new(RwLock::new(MockTableModify::new()));
         let index_key = IndexKey::new(&"vector".to_string().into(), &"store".to_string().into());
@@ -1248,6 +1348,7 @@ mod tests {
             Arc::clone(&table),
             rx_db_rows,
             tx_index,
+            tx_memory,
             Arc::clone(&metrics),
         ));
 
@@ -1289,7 +1390,7 @@ mod tests {
         let Some(VsIndexModify::RemoveVector {
             partition_id,
             primary_id,
-            ..
+            shipping_label,
         }) = rx_index.recv().await
         else {
             unreachable!();
@@ -1297,6 +1398,7 @@ mod tests {
         assert_eq!(primary_id, 5.into());
         assert_eq!(partition_id, 6.into());
 
+        shipping_label.commit();
         drop(tx_db_rows);
         assert!(rx_index.recv().await.is_none());
         assert_modified_metric_counts(&metrics, 0., 0., 1.);
@@ -1306,6 +1408,7 @@ mod tests {
     async fn remove_partition() {
         let (tx_db_rows, rx_db_rows) = mpsc::channel(10);
         let (tx_index, mut rx_index) = mpsc::channel::<VsIndexModify>(10);
+        let tx_memory = memory_can_allocate();
         let metrics: Arc<Metrics> = Arc::new(Metrics::new());
         let table = Arc::new(RwLock::new(MockTableModify::new()));
         let index_key = IndexKey::new(&"vector".to_string().into(), &"store".to_string().into());
@@ -1315,6 +1418,7 @@ mod tests {
             Arc::clone(&table),
             rx_db_rows,
             tx_index,
+            tx_memory,
             Arc::clone(&metrics),
         ));
 

@@ -12,6 +12,9 @@ use crate::IndexMetadata;
 use crate::ShippingLabel;
 use crate::db_index;
 use crate::db_index::DbIndexSession;
+use crate::memory::Allocate;
+use crate::memory::Memory;
+use crate::memory::MemoryExt;
 use crate::perf;
 use crate::shipping_label;
 use anyhow::anyhow;
@@ -20,9 +23,12 @@ use scylla::cluster::metadata::NativeType;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
+use tokio::sync::watch;
+use tokio::time;
 use tracing::Instrument;
 use tracing::debug;
 use tracing::error;
@@ -51,6 +57,7 @@ pub(crate) async fn new<T: DbDriver>(
     db_session: DbIndexSession<T>,
     metadata: &IndexMetadata,
     tx_indexed_row: mpsc::Sender<(DbIndexedRow, ShippingLabel)>,
+    memory: mpsc::Sender<Memory>,
 ) -> anyhow::Result<mpsc::Sender<DbFetch>> {
     let key = metadata.key();
 
@@ -66,11 +73,27 @@ pub(crate) async fn new<T: DbDriver>(
         .await?,
     );
     tokio::spawn({
+        let tx_retry = tx_retry.downgrade();
         async move {
             debug!("starting");
+            let rx_allocate = memory.subscribe_allocate().await;
+            let mut allocate_prev = Allocate::Can;
             while let Some(shipping_label) = rx_retry.recv().await {
                 if retry.tx_indexed_row.is_closed() {
                     shipping_label.commit();
+                    break;
+                }
+                if cannot_allocate_memory(&rx_allocate, &mut allocate_prev) {
+                    const SLEEP_DURATION: Duration = Duration::from_millis(100);
+                    time::sleep(SLEEP_DURATION).await;
+                    let Some(tx_retry) = tx_retry.upgrade() else {
+                        shipping_label.commit();
+                        break;
+                    };
+                    let Err(shipping_label) = tx_retry.send(shipping_label) else {
+                        continue;
+                    };
+                    shipping_label.0.commit();
                     break;
                 }
                 let retry = Arc::clone(&retry);
@@ -107,6 +130,22 @@ pub(crate) async fn new<T: DbDriver>(
     );
 
     Ok(tx_fetch)
+}
+
+fn cannot_allocate_memory(
+    rx_allocate: &watch::Receiver<Allocate>,
+    allocate_prev: &mut Allocate,
+) -> bool {
+    let allocate = *rx_allocate.borrow();
+    if allocate == Allocate::Cannot {
+        if *allocate_prev == Allocate::Can {
+            error!("Unable to process retry loop: not enough memory to reserve more space");
+        }
+        *allocate_prev = allocate;
+        return true;
+    }
+    *allocate_prev = allocate;
+    false
 }
 
 struct Retry<T: DbDriver> {

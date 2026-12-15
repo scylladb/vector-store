@@ -38,6 +38,7 @@ use crate::db_index;
 use crate::db_index::DbIndex;
 use crate::internals::Internals;
 use crate::internals::InternalsExt;
+use crate::memory::Memory;
 use crate::node_state::Event;
 use crate::node_state::NodeState;
 use crate::node_state::NodeStateExt;
@@ -342,6 +343,7 @@ pub(crate) async fn new<T: DbDriver>(
     internals: mpsc::Sender<Internals>,
     mut config_rx: watch::Receiver<Arc<Config>>,
     db_driver: T,
+    memory: mpsc::Sender<Memory>,
     metrics: Arc<Metrics>,
 ) -> anyhow::Result<mpsc::Sender<Db>> {
     let (tx, mut rx) = mpsc::channel(perf::channel_size().into());
@@ -375,6 +377,7 @@ pub(crate) async fn new<T: DbDriver>(
                                             config_rx.clone(),
                                             db_driver.clone(),
                                             session_rx.clone(),
+                                            memory.clone(),
                                             metrics.clone()
                                         )
                                         .await;
@@ -668,6 +671,7 @@ struct Statements<T: DbDriver> {
     config_rx: watch::Receiver<Arc<Config>>,
     db_driver: T,
     session_rx: watch::Receiver<Option<T::Session>>,
+    memory: mpsc::Sender<Memory>,
     metrics: Arc<Metrics>,
     st_latest_schema_version: T::Statement,
     st_get_indexes: T::Statement,
@@ -691,10 +695,12 @@ impl<T: DbDriver> Statements<T> {
         config_rx: watch::Receiver<Arc<Config>>,
         db_driver: T,
         session_rx: watch::Receiver<Option<T::Session>>,
+        memory: mpsc::Sender<Memory>,
         metrics: Arc<Metrics>,
     ) -> anyhow::Result<Self> {
         Ok(Self {
             config_rx,
+            memory,
             metrics,
 
             st_latest_schema_version: db_driver.prepare_latest_schema_version(&session).await?,
@@ -730,6 +736,7 @@ impl<T: DbDriver> Statements<T> {
             metadata,
             node_state,
             internals,
+            self.memory.clone(),
             self.metrics.clone(),
             cdc_error_notify,
         )
