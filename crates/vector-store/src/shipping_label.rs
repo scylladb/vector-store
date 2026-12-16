@@ -7,9 +7,11 @@ use crate::PartitionId;
 use crate::PrimaryId;
 use crate::PrimaryKey;
 use crate::Timestamp;
+use crate::Vector;
 use crate::metrics::DirtyFlag;
 use prometheus::Histogram;
 use std::mem;
+use std::sync::Arc;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::mpsc;
 
@@ -50,34 +52,80 @@ impl RetrySender {
 }
 
 #[derive(Debug)]
+enum Guard {
+    None,
+    Fullscan(#[allow(dead_code)] mpsc::Sender<()>),
+    Cdc(Timestamp, Histogram),
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if let Self::Cdc(timestamp, histogram) = self {
+            histogram.observe(timestamp.elapsed().as_secs_f64())
+        }
+    }
+}
+
+#[derive(Debug)]
 struct InfoFullscan {
     primary_key: PrimaryKey,
     timestamp: Timestamp,
     retry: Retry,
-    _guard: mpsc::Sender<()>,
+    guard: Guard,
 }
 
 #[derive(Debug)]
 struct InfoCdc {
     primary_key: PrimaryKey,
-    timestamp: Timestamp,
     retry: Retry,
-    histogram: Histogram,
+    guard: Guard,
 }
 
-impl Drop for InfoCdc {
-    fn drop(&mut self) {
-        self.histogram
-            .observe(self.timestamp.elapsed().as_secs_f64());
-    }
+#[derive(Debug)]
+struct InfoAddVector {
+    partition_id: PartitionId,
+    primary_id: PrimaryId,
+    vector: Arc<Vector>,
+    retry: Retry,
+    _guard: Guard,
+}
+
+#[derive(Debug)]
+struct InfoAddDocument {
+    partition_id: PartitionId,
+    primary_id: PrimaryId,
+    document: Arc<String>,
+    retry: Retry,
+    _guard: Guard,
+}
+
+#[derive(Debug)]
+struct InfoRemoveValue {
+    partition_id: PartitionId,
+    primary_id: PrimaryId,
+    retry: Retry,
+    _guard: Guard,
 }
 
 /// What a change in flight holds until the index has applied it, and drops then.
 #[derive(Debug)]
 enum Info {
     Empty,
-    Fullscan(#[allow(dead_code)] InfoFullscan),
-    Cdc(#[allow(dead_code)] InfoCdc),
+    Fullscan(InfoFullscan),
+    Cdc(InfoCdc),
+    AddVector(InfoAddVector),
+    AddDocument(InfoAddDocument),
+    RemoveValue(InfoRemoveValue),
+}
+
+impl Info {
+    fn extract_guard(&mut self) -> Guard {
+        match mem::replace(self, Info::Empty) {
+            Info::Fullscan(info) => info.guard,
+            Info::Cdc(info) => info.guard,
+            _ => Guard::None,
+        }
+    }
 }
 
 /// Tells the monitor of an index, when dropped, that the index has applied the add of a row,
@@ -129,6 +177,9 @@ impl Drop for ShippingLabel {
             Info::Empty => return,
             Info::Fullscan(info) => info.retry.sender(),
             Info::Cdc(info) => info.retry.sender(),
+            Info::AddVector(info) => info.retry.sender(),
+            Info::AddDocument(info) => info.retry.sender(),
+            Info::RemoveValue(info) => info.retry.sender(),
         };
         let shipping_label = mem::replace(self, Self::empty());
         sender.send(shipping_label);
@@ -150,7 +201,7 @@ impl ShippingLabel {
         primary_key: PrimaryKey,
         timestamp: Timestamp,
         retry: Retry,
-        _guard: mpsc::Sender<()>,
+        guard: mpsc::Sender<()>,
     ) -> Self {
         Self(Box::new(State {
             dirty: None,
@@ -158,7 +209,7 @@ impl ShippingLabel {
                 primary_key,
                 timestamp,
                 retry,
-                _guard,
+                guard: Guard::Fullscan(guard),
             }),
             applied: None,
             #[cfg(any(test, feature = "test-utils"))]
@@ -176,14 +227,65 @@ impl ShippingLabel {
             dirty: None,
             info: Info::Cdc(InfoCdc {
                 primary_key,
-                timestamp,
                 retry,
-                histogram,
+                guard: Guard::Cdc(timestamp, histogram),
             }),
             applied: None,
             #[cfg(any(test, feature = "test-utils"))]
             in_progress_guard: None,
         }))
+    }
+
+    pub(crate) async fn add_vector(
+        mut self,
+        partition_id: PartitionId,
+        primary_id: PrimaryId,
+        vector: Arc<Vector>,
+        retry: Retry,
+    ) -> Option<Self> {
+        let _metrics = self.0.info.extract_guard();
+        self.0.info = Info::AddVector(InfoAddVector {
+            partition_id,
+            primary_id,
+            vector,
+            retry,
+            _guard: _metrics,
+        });
+        Some(self)
+    }
+
+    pub(crate) async fn add_document(
+        mut self,
+        partition_id: PartitionId,
+        primary_id: PrimaryId,
+        document: Arc<String>,
+        retry: Retry,
+    ) -> Option<Self> {
+        let _metrics = self.0.info.extract_guard();
+        self.0.info = Info::AddDocument(InfoAddDocument {
+            partition_id,
+            primary_id,
+            document,
+            retry,
+            _guard: _metrics,
+        });
+        Some(self)
+    }
+
+    pub(crate) async fn remove_value(
+        mut self,
+        partition_id: PartitionId,
+        primary_id: PrimaryId,
+        retry: Retry,
+    ) -> Option<Self> {
+        let _metrics = self.0.info.extract_guard();
+        self.0.info = Info::RemoveValue(InfoRemoveValue {
+            partition_id,
+            primary_id,
+            retry,
+            _guard: _metrics,
+        });
+        Some(self)
     }
 
     pub(crate) fn commit(mut self) {
@@ -232,19 +334,50 @@ impl ShippingLabel {
         std::mem::replace(self, marker)
     }
 
+    pub(crate) fn as_add_vector(&self) -> Option<(PartitionId, PrimaryId, Arc<Vector>)> {
+        if let Info::AddVector(info) = &self.0.info {
+            Some((info.partition_id, info.primary_id, Arc::clone(&info.vector)))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn as_add_document(&self) -> Option<(PartitionId, PrimaryId, Arc<String>)> {
+        if let Info::AddDocument(info) = &self.0.info {
+            Some((
+                info.partition_id,
+                info.primary_id,
+                Arc::clone(&info.document),
+            ))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn as_remove_value(&self) -> Option<(PartitionId, PrimaryId)> {
+        if let Info::RemoveValue(info) = &self.0.info {
+            Some((info.partition_id, info.primary_id))
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn primary_key(&self) -> Option<PrimaryKey> {
         match &self.0.info {
-            Info::Empty => None,
             Info::Fullscan(info) => Some(info.primary_key.clone()),
             Info::Cdc(info) => Some(info.primary_key.clone()),
+            _ => None,
         }
     }
 
     pub(crate) fn timestamp(&self) -> Option<Timestamp> {
         match &self.0.info {
-            Info::Empty => None,
             Info::Fullscan(info) => Some(info.timestamp),
-            Info::Cdc(info) => Some(info.timestamp),
+            Info::Cdc(info) => match info.guard {
+                Guard::Cdc(timestamp, _) => Some(timestamp),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
