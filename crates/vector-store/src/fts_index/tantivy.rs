@@ -52,7 +52,9 @@ use tantivy::tokenizer::TextAnalyzer;
 use tantivy::tokenizer::WhitespaceTokenizer;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
+use tracing::Instrument;
 use tracing::debug;
+use tracing::error_span;
 use tracing::warn;
 
 pub(crate) struct TantivyIndexFactory {
@@ -356,104 +358,109 @@ pub(crate) fn new(
     commit_threshold: usize,
 ) -> mpsc::Sender<FtsIndex> {
     let (tx, mut rx) = mpsc::channel::<FtsIndex>(perf::channel_size().into());
-    tokio::spawn(async move {
-        let key = index.key;
-        debug!("fts index actor starting for {key}");
-        let mut indexes = Indexes::new(
-            key.clone(),
-            Arc::clone(&table),
-            worker.clone(),
-            memory,
-            commit_interval,
-            commit_threshold,
-            move |key, worker| new_index(index.analyzer, index.positions, key, worker),
-        )
-        .await;
+    let key = index.key.clone();
+    tokio::spawn(
+        async move {
+            let key = index.key;
+            debug!("fts index actor starting for {key}");
+            let mut indexes = Indexes::new(
+                key.clone(),
+                Arc::clone(&table),
+                worker.clone(),
+                memory,
+                commit_interval,
+                commit_threshold,
+                move |key, worker| new_index(index.analyzer, index.positions, key, worker),
+            )
+            .await;
 
-        loop {
-            tokio::select! {
-                msg = rx.recv() => {
-                    let Some(msg) = msg else {
-                        break;
-                    };
-                    match msg {
-                        FtsIndex::AddDocument {
-                            primary_id,
-                            document,
-                            shipping_label,
-                        } => {
-                            indexes.add_document(primary_id, document, shipping_label).await;
-                        }
-                        FtsIndex::RemoveDocument {
-                            primary_id,
-                            shipping_label,
-                        } => {
-                            indexes.remove_document(primary_id, shipping_label).await;
-                        }
-                        FtsIndex::Count { tx, index_key, .. } => {
-                            _ = tx.send(Ok(indexes.count(&index_key)));
-                        }
-                        FtsIndex::Search {
-                            index_key,
-                            query,
-                            limit,
-                            tx,
-                        } => {
-                            let Some(index) = indexes.get(&index_key) else {
-                                _ = tx.send(Ok((vec![], vec![])));
-                                continue;
-                            };
-                            let table = Arc::clone(&table);
-                            worker
-                                .spawn_blocking(move || {
-                                    let result = handle_search(
-                                        &index,
-                                        table.as_ref(),
-                                        &index_key,
-                                        &query,
-                                        limit,
-                                    );
-                                    _ = tx.send(result);
-                                })
-                                .await;
-                        }
-                        FtsIndex::Highlight {
-                            index_key,
-                            query,
-                            documents,
-                            tx,
-                        } => {
-                            let Some(index) = indexes.get(&index_key) else {
-                                _ = tx.send(Err(anyhow!("fts: missing index {index_key}")));
-                                continue;
-                            };
-                            tokio::spawn(highlight_documents(
-                                index,
+            loop {
+                tokio::select! {
+                    msg = rx.recv() => {
+                        let Some(msg) = msg else {
+                            break;
+                        };
+                        match msg {
+                            FtsIndex::AddDocument {
+                                primary_id,
+                                document,
+                                shipping_label,
+                            } => {
+                                indexes.add_document(primary_id, document, shipping_label).await;
+                            }
+                            FtsIndex::RemoveDocument {
+                                primary_id,
+                                shipping_label,
+                            } => {
+                                indexes.remove_document(primary_id, shipping_label).await;
+                            }
+                            FtsIndex::Count { tx, index_key, .. } => {
+                                _ = tx.send(Ok(indexes.count(&index_key)));
+                            }
+                            FtsIndex::Search {
+                                index_key,
+                                query,
+                                limit,
+                                tx,
+                            } => {
+                                let Some(index) = indexes.get(&index_key) else {
+                                    _ = tx.send(Ok((vec![], vec![])));
+                                    continue;
+                                };
+                                let table = Arc::clone(&table);
+                                worker
+                                    .spawn_blocking(move || {
+                                        let result = handle_search(
+                                            &index,
+                                            table.as_ref(),
+                                            &index_key,
+                                            &query,
+                                            limit,
+                                        );
+                                        _ = tx.send(result);
+                                    })
+                                    .await;
+                            }
+                            FtsIndex::Highlight {
+                                index_key,
                                 query,
                                 documents,
                                 tx,
-                                worker.clone(),
-                            ));
-                        }
-                        FtsIndex::Stats { index_key, tx } => {
-                            let Some(index) = indexes.get(&index_key) else {
-                                _ = tx.send(Ok(FtsStats::default()));
-                                continue;
-                            };
-                            worker
-                                .spawn_blocking(move || {
-                                    let result = handle_stats(&index);
-                                    _ = tx.send(result);
-                                })
-                                .await;
+                            } => {
+                                let Some(index) = indexes.get(&index_key) else {
+                                    _ = tx.send(Err(anyhow!("fts: missing index {index_key}")));
+                                    continue;
+                                };
+                                tokio::spawn(highlight_documents(
+                                    index,
+                                    query,
+                                    documents,
+                                    tx,
+                                    worker.clone(),
+                                ));
+                            }
+                            FtsIndex::Stats { index_key, tx } => {
+                                let Some(index) = indexes.get(&index_key) else {
+                                    _ = tx.send(Ok(FtsStats::default()));
+                                    continue;
+                                };
+                                worker
+                                    .spawn_blocking(move || {
+                                        let result = handle_stats(&index);
+                                        _ = tx.send(result);
+                                    })
+                                    .await;
+                            }
+                            FtsIndex::Commit => indexes.commit_or_reload(),
                         }
                     }
+                    _ = indexes.commit_interval_tick() => indexes.commit_or_reload(),
                 }
-                _ = indexes.commit_interval_tick() => indexes.commit_or_reload(),
             }
+            debug!("fts index actor finished for {key}");
         }
-        debug!("fts index actor finished for {key}");
-    });
+        .instrument(error_span!("fts-index-tantivy", "{key}")),
+    );
     tx
 }
 

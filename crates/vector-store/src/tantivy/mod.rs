@@ -47,7 +47,9 @@ use tokio::sync::SemaphorePermit;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
+use tracing::Instrument;
 use tracing::error;
+use tracing::error_span;
 
 pub(crate) const COMMIT_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const MAX_UNCOMMITTED_THRESHOLD: usize = 10_000;
@@ -431,12 +433,15 @@ impl Index {
                 if session.mutations.is_empty() {
                     return;
                 }
-                tokio::spawn(write_session(
-                    Arc::clone(self),
-                    key.clone(),
-                    worker.clone(),
-                    commit_threshold,
-                ));
+                tokio::spawn(
+                    write_session(
+                        Arc::clone(self),
+                        key.clone(),
+                        worker.clone(),
+                        commit_threshold,
+                    )
+                    .instrument(error_span!("tantivy-write-session", "{key}")),
+                );
             }
             _ => self.wake.notify_one(),
         }
@@ -650,19 +655,25 @@ fn spawn_mutations(
 ) -> mpsc::Sender<Mutation> {
     let capacity = perf::channel_size().into();
     let (tx, mut rx) = mpsc::channel(capacity);
-    tokio::spawn(async move {
-        let mut mutations = Vec::with_capacity(capacity);
-        while rx.recv_many(&mut mutations, capacity).await > 0 {
-            let pending = {
-                let mut session = index.session.lock().unwrap();
-                session.mutations.append(&mut mutations);
-                session.mutations.len()
-            };
-            if pending >= commit_threshold {
-                index.flush(&key, &worker, commit_threshold);
+    tokio::spawn(
+        {
+            let key = key.clone();
+            async move {
+                let mut mutations = Vec::with_capacity(capacity);
+                while rx.recv_many(&mut mutations, capacity).await > 0 {
+                    let pending = {
+                        let mut session = index.session.lock().unwrap();
+                        session.mutations.append(&mut mutations);
+                        session.mutations.len()
+                    };
+                    if pending >= commit_threshold {
+                        index.flush(&key, &worker, commit_threshold);
+                    }
+                }
             }
         }
-    });
+        .instrument(error_span!("tantivy-spawn-mutations", "{key}")),
+    );
     tx
 }
 

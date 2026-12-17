@@ -35,7 +35,9 @@ use tantivy::schema::IndexRecordOption;
 use tantivy::schema::TextFieldIndexing;
 use tantivy::schema::TextOptions;
 use tokio::sync::mpsc;
+use tracing::Instrument;
 use tracing::debug;
+use tracing::error_span;
 
 pub(crate) struct Factory {
     worker: async_channel::Sender<Worker>,
@@ -150,77 +152,81 @@ pub(crate) fn new(
     commit_threshold: usize,
 ) -> mpsc::Sender<PatternIndex> {
     let (tx, mut rx) = mpsc::channel::<PatternIndex>(perf::channel_size().into());
-    tokio::spawn(async move {
-        let key = config.key;
-        debug!("pattern index actor starting for {key}");
-        let mut indexes = Indexes::new(
-            key.clone(),
-            Arc::clone(&table),
-            worker.clone(),
-            memory,
-            commit_interval,
-            commit_threshold,
-            new_index,
-        )
-        .await;
+    let key = config.key.clone();
+    tokio::spawn(
+        async move {
+            let key = config.key;
+            debug!("pattern index actor starting for {key}");
+            let mut indexes = Indexes::new(
+                key.clone(),
+                Arc::clone(&table),
+                worker.clone(),
+                memory,
+                commit_interval,
+                commit_threshold,
+                new_index,
+            )
+            .await;
 
-        loop {
-            tokio::select! {
-                msg = rx.recv() => {
-                    let Some(msg) = msg else {
-                        break;
-                    };
-                    match msg {
-                        PatternIndex::AddDocument {
-                            primary_id,
-                            document,
-                            shipping_label,
-                        } => {
-                            let document =
-                                gram::framed(&config.case_sensitive.fold(document));
-                            indexes.add_document(primary_id, document, shipping_label).await;
-                        }
-                        PatternIndex::RemoveDocument {
-                            primary_id,
-                            shipping_label,
-                        } => {
-                            indexes.remove_document(primary_id, shipping_label).await;
-                        }
-                        PatternIndex::Count { tx, index_key, .. } => {
-                            _ = tx.send(Ok(indexes.count(&index_key)));
-                        }
-                        PatternIndex::Like {
-                            index_key,
-                            pattern,
-                            limit,
-                            tx,
-                        } => {
-                            let Some(index) = indexes.get(&index_key) else {
-                                _ = tx.send(Ok(vec![]));
-                                continue;
-                            };
-                            let pattern = config.case_sensitive.fold(pattern);
-                            let table = Arc::clone(&table);
-                            worker
-                                .spawn_blocking(move || {
-                                    let result = handle_like(
-                                        &index,
-                                        table.as_ref(),
-                                        &index_key,
-                                        &pattern,
-                                        limit,
-                                    );
-                                    _ = tx.send(result);
-                                })
-                                .await;
+            loop {
+                tokio::select! {
+                    msg = rx.recv() => {
+                        let Some(msg) = msg else {
+                            break;
+                        };
+                        match msg {
+                            PatternIndex::AddDocument {
+                                primary_id,
+                                document,
+                                shipping_label,
+                            } => {
+                                let document = gram::framed(&config.case_sensitive.fold(document));
+                                indexes.add_document(primary_id, document, shipping_label).await;
+                            }
+                            PatternIndex::RemoveDocument {
+                                primary_id,
+                                shipping_label,
+                            } => {
+                                indexes.remove_document(primary_id, shipping_label).await;
+                            }
+                            PatternIndex::Count { tx, index_key, .. } => {
+                                _ = tx.send(Ok(indexes.count(&index_key)));
+                            }
+                            PatternIndex::Like {
+                                index_key,
+                                pattern,
+                                limit,
+                                tx,
+                            } => {
+                                let Some(index) = indexes.get(&index_key) else {
+                                    _ = tx.send(Ok(vec![]));
+                                    continue;
+                                };
+                                let pattern = config.case_sensitive.fold(pattern);
+                                let table = Arc::clone(&table);
+                                worker
+                                    .spawn_blocking(move || {
+                                        let result = handle_like(
+                                            &index,
+                                            table.as_ref(),
+                                            &index_key,
+                                            &pattern,
+                                            limit,
+                                        );
+                                        _ = tx.send(result);
+                                    })
+                                    .await;
+                            }
+                            PatternIndex::Commit => indexes.commit_or_reload(),
                         }
                     }
+                    _ = indexes.commit_interval_tick() => indexes.commit_or_reload(),
                 }
-                _ = indexes.commit_interval_tick() => indexes.commit_or_reload(),
             }
+            debug!("pattern index actor finished for {key}");
         }
-        debug!("pattern index actor finished for {key}");
-    });
+        .instrument(error_span!("pattern-index-tantivy", "{key}")),
+    );
     tx
 }
 

@@ -62,6 +62,8 @@ impl IndexStatus {
 }
 
 pub(crate) trait IndexDispatch {
+    fn commit(&self) -> impl Future<Output = ()> + Send;
+
     fn add_vector(
         &self,
         _partition_id: PartitionId,
@@ -102,6 +104,8 @@ pub(crate) trait IndexDispatch {
 }
 
 impl IndexDispatch for mpsc::Sender<VsIndexModify> {
+    async fn commit(&self) {}
+
     async fn add_vector(
         &self,
         partition_id: PartitionId,
@@ -133,6 +137,10 @@ impl IndexDispatch for mpsc::Sender<VsIndexModify> {
 }
 
 impl IndexDispatch for mpsc::Sender<FtsIndex> {
+    async fn commit(&self) {
+        FtsIndexExt::commit(self).await;
+    }
+
     async fn add_document(
         &self,
         _partition_id: PartitionId,
@@ -162,6 +170,10 @@ impl IndexDispatch for mpsc::Sender<FtsIndex> {
 }
 
 impl IndexDispatch for mpsc::Sender<PatternIndex> {
+    async fn commit(&self) {
+        PatternIndexExt::commit(self).await;
+    }
+
     async fn add_document(
         &self,
         _partition_id: PartitionId,

@@ -34,6 +34,7 @@ pub(crate) enum PatternIndex {
         limit: Limit,
         tx: oneshot::Sender<PatternLikeR>,
     },
+    Commit,
 }
 
 pub(crate) trait PatternIndexExt {
@@ -50,6 +51,7 @@ pub(crate) trait PatternIndexExt {
     ) -> anyhow::Result<()>;
     async fn count(&self, index_key: IndexKey) -> CountR;
     async fn like(&self, index_key: IndexKey, pattern: String, limit: Limit) -> PatternLikeR;
+    async fn commit(&self);
 }
 
 impl PatternIndexExt for mpsc::Sender<PatternIndex> {
@@ -97,5 +99,9 @@ impl PatternIndexExt for mpsc::Sender<PatternIndex> {
         })
         .await?;
         rx.await?
+    }
+
+    async fn commit(&self) {
+        _ = self.send(PatternIndex::Commit).await;
     }
 }

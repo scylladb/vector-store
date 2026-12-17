@@ -55,6 +55,7 @@ pub(crate) enum FtsIndex {
         index_key: IndexKey,
         tx: oneshot::Sender<FtsStatsR>,
     },
+    Commit,
 }
 
 pub(crate) trait FtsIndexExt {
@@ -78,6 +79,7 @@ pub(crate) trait FtsIndexExt {
         documents: mpsc::Receiver<String>,
     ) -> FtsHighlightR;
     async fn stats(&self, index_key: IndexKey) -> FtsStatsR;
+    async fn commit(&self);
 }
 
 impl FtsIndexExt for mpsc::Sender<FtsIndex> {
@@ -148,5 +150,9 @@ impl FtsIndexExt for mpsc::Sender<FtsIndex> {
         let (tx, rx) = oneshot::channel();
         self.send(FtsIndex::Stats { index_key, tx }).await?;
         rx.await?
+    }
+
+    async fn commit(&self) {
+        _ = self.send(FtsIndex::Commit).await;
     }
 }
