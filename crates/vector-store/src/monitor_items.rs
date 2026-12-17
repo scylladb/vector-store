@@ -208,9 +208,9 @@ pub(crate) enum MonitorItems {}
 /// in the index, so the remove of a row waits here until its add is applied, or the add could
 /// run after it and survive.
 struct InFlight {
-    ids: HashSet<PrimaryId>,
-    tx: mpsc::UnboundedSender<PrimaryId>,
-    rx: mpsc::UnboundedReceiver<PrimaryId>,
+    ids: HashSet<(PartitionId, PrimaryId)>,
+    tx: mpsc::UnboundedSender<(PartitionId, PrimaryId)>,
+    rx: mpsc::UnboundedReceiver<(PartitionId, PrimaryId)>,
 }
 
 impl InFlight {
@@ -223,10 +223,10 @@ impl InFlight {
         }
     }
 
-    fn add(&mut self, primary_id: PrimaryId) -> Applied {
+    fn add(&mut self, partition_id: PartitionId, primary_id: PrimaryId) -> Applied {
         self.drain();
-        self.ids.insert(primary_id);
-        Applied::new(primary_id, self.tx.clone())
+        self.ids.insert((partition_id, primary_id));
+        Applied::new(partition_id, primary_id, self.tx.clone())
     }
 
     fn drain(&mut self) {
@@ -235,8 +235,8 @@ impl InFlight {
         }
     }
 
-    async fn wait(&mut self, primary_id: PrimaryId) {
-        while self.ids.contains(&primary_id)
+    async fn wait(&mut self, partition_id: PartitionId, primary_id: PrimaryId) {
+        while self.ids.contains(&(partition_id, primary_id))
             && let Some(applied) = self.rx.recv().await
         {
             self.ids.remove(&applied);
@@ -355,7 +355,9 @@ async fn process_operations<I: IndexDispatch>(
                         partition_id,
                         primary_id,
                         vector,
-                        shipping_label.take().applying(in_flight.add(primary_id)),
+                        shipping_label
+                            .take()
+                            .applying(in_flight.add(partition_id, primary_id)),
                     )
                     .await
                     .is_dead()
@@ -383,7 +385,9 @@ async fn process_operations<I: IndexDispatch>(
                         partition_id,
                         primary_id,
                         document,
-                        shipping_label.take().applying(in_flight.add(primary_id)),
+                        shipping_label
+                            .take()
+                            .applying(in_flight.add(partition_id, primary_id)),
                     )
                     .await
                     .is_dead()
@@ -403,7 +407,7 @@ async fn process_operations<I: IndexDispatch>(
                 primary_id,
                 partition_id,
             } => {
-                in_flight.wait(primary_id).await;
+                in_flight.wait(partition_id, primary_id).await;
 
                 // The index applies the removal apart from the add, which may go to another
                 // partition, so the removal marks the index too.
@@ -419,7 +423,7 @@ async fn process_operations<I: IndexDispatch>(
                 primary_id,
                 partition_id,
             } => {
-                in_flight.wait(primary_id).await;
+                in_flight.wait(partition_id, primary_id).await;
 
                 if index
                     .remove_value(partition_id, primary_id, shipping_label.take())

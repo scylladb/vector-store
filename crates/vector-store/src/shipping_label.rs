@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
  */
 
+use crate::PartitionId;
 use crate::PrimaryId;
 use crate::PrimaryKey;
 use crate::Timestamp;
@@ -83,19 +84,28 @@ enum Info {
 /// so that a remove of the row may follow.
 #[derive(Debug)]
 pub(crate) struct Applied {
+    partition_id: PartitionId,
     primary_id: PrimaryId,
-    tx: mpsc::UnboundedSender<PrimaryId>,
+    tx: mpsc::UnboundedSender<(PartitionId, PrimaryId)>,
 }
 
 impl Applied {
-    pub(crate) fn new(primary_id: PrimaryId, tx: mpsc::UnboundedSender<PrimaryId>) -> Self {
-        Self { primary_id, tx }
+    pub(crate) fn new(
+        partition_id: PartitionId,
+        primary_id: PrimaryId,
+        tx: mpsc::UnboundedSender<(PartitionId, PrimaryId)>,
+    ) -> Self {
+        Self {
+            partition_id,
+            primary_id,
+            tx,
+        }
     }
 }
 
 impl Drop for Applied {
     fn drop(&mut self) {
-        _ = self.tx.send(self.primary_id);
+        _ = self.tx.send((self.partition_id, self.primary_id));
     }
 }
 
