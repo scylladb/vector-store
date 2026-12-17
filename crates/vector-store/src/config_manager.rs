@@ -60,7 +60,7 @@ pub struct ConfigReceivers {
     pub mtls_http: watch::Receiver<Option<Arc<HttpServerConfig>>>,
 }
 
-async fn derive_http_config(config: &Config) -> anyhow::Result<HttpServerConfig> {
+async fn load_http_config(config: &Config) -> anyhow::Result<HttpServerConfig> {
     let tls = match load_server_identity(config).await? {
         Some(identity) => Some(TlsServerConfig::new(&identity)?),
         None => None,
@@ -89,7 +89,7 @@ async fn load_ca_bundle(config: &Config) -> anyhow::Result<Option<tls::CaBundle>
     }
 }
 
-async fn derive_mtls_http_config(config: &Config) -> anyhow::Result<Option<HttpServerConfig>> {
+async fn load_mtls_http_config(config: &Config) -> anyhow::Result<Option<HttpServerConfig>> {
     let ca_bundle = match load_ca_bundle(config).await? {
         Some(bundle) => bundle,
         None => return Ok(None),
@@ -128,8 +128,8 @@ impl ConfigManager {
     /// # Returns
     /// A tuple of (ConfigManager, config receivers)
     pub async fn new(config: Config) -> anyhow::Result<(Self, ConfigReceivers)> {
-        let http = derive_http_config(&config).await?;
-        let mtls_http = derive_mtls_http_config(&config).await?;
+        let http = load_http_config(&config).await?;
+        let mtls_http = load_mtls_http_config(&config).await?;
         let (config_tx, config_rx) = watch::channel(Arc::new(config));
         let (http_config_tx, http_config_rx) = watch::channel(Some(Arc::new(http)));
         let (mtls_http_config_tx, mtls_http_config_rx) = watch::channel(mtls_http.map(Arc::new));
@@ -158,36 +158,36 @@ impl ConfigManager {
         });
     }
 
-    /// Returns `false` if an HTTP server config could not be derived and the previous one is kept.
+    /// Returns `false` if an HTTP server config could not be loaded and the previous one is kept.
     async fn send_config(&self, config: Config) -> bool {
-        let http_derived = match derive_http_config(&config).await {
+        let http_loaded = match load_http_config(&config).await {
             Ok(http) => {
                 self.http_config_tx.send(Some(Arc::new(http))).ok();
                 true
             }
             Err(e) => {
                 tracing::error!(
-                    "Failed to derive HTTP server config: {e}. \
+                    "Failed to load HTTP server config: {e}. \
                      Keeping previous HTTP server config to avoid TLS downgrade"
                 );
                 false
             }
         };
-        let mtls_http_derived = match derive_mtls_http_config(&config).await {
+        let mtls_http_loaded = match load_mtls_http_config(&config).await {
             Ok(mtls_http) => {
                 self.mtls_http_config_tx.send(mtls_http.map(Arc::new)).ok();
                 true
             }
             Err(e) => {
                 tracing::error!(
-                    "Failed to derive mTLS HTTP server config: {e}. \
+                    "Failed to load mTLS HTTP server config: {e}. \
                      Keeping previous mTLS HTTP server config"
                 );
                 false
             }
         };
         self.config_tx.send(Arc::new(config)).ok();
-        http_derived && mtls_http_derived
+        http_loaded && mtls_http_loaded
     }
 
     /// Check for configuration changes that require a server restart and log warnings.
