@@ -22,7 +22,6 @@ use crate::metrics::OP_UPDATE;
 use crate::pattern_index::PatternIndex;
 use crate::pattern_index::PatternIndexExt;
 use crate::perf;
-use crate::shipping_label::Applied;
 use crate::table::Operation;
 use crate::table::PartitionId;
 use crate::table::PrimaryId;
@@ -223,10 +222,14 @@ impl InFlight {
         }
     }
 
-    fn add(&mut self, partition_id: PartitionId, primary_id: PrimaryId) -> Applied {
+    fn add(
+        &mut self,
+        partition_id: PartitionId,
+        primary_id: PrimaryId,
+    ) -> mpsc::UnboundedSender<(PartitionId, PrimaryId)> {
         self.drain();
         self.ids.insert((partition_id, primary_id));
-        Applied::new(partition_id, primary_id, self.tx.clone())
+        self.tx.clone()
     }
 
     fn drain(&mut self) {
@@ -865,10 +868,7 @@ mod tests {
                 .unwrap();
         }
 
-        let Some(VsIndexModify::AddVector {
-            mut shipping_label, ..
-        }) = rx_index.recv().await
-        else {
+        let Some(VsIndexModify::AddVector { shipping_label, .. }) = rx_index.recv().await else {
             unreachable!();
         };
         assert!(
@@ -878,7 +878,7 @@ mod tests {
             "the remove must wait until its add is applied"
         );
 
-        shipping_label.applied();
+        shipping_label.commit();
         let Some(VsIndexModify::RemoveVector { primary_id, .. }) = rx_index.recv().await else {
             unreachable!();
         };

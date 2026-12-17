@@ -87,6 +87,7 @@ struct InfoAddVector {
     primary_id: PrimaryId,
     vector: Arc<Vector>,
     retry: Retry,
+    apply: mpsc::UnboundedSender<(PartitionId, PrimaryId)>,
     _guard: Guard,
 }
 
@@ -96,6 +97,7 @@ struct InfoAddDocument {
     primary_id: PrimaryId,
     document: Arc<String>,
     retry: Retry,
+    apply: mpsc::UnboundedSender<(PartitionId, PrimaryId)>,
     _guard: Guard,
 }
 
@@ -128,41 +130,11 @@ impl Info {
     }
 }
 
-/// Tells the monitor of an index, when dropped, that the index has applied the add of a row,
-/// so that a remove of the row may follow.
-#[derive(Debug)]
-pub(crate) struct Applied {
-    partition_id: PartitionId,
-    primary_id: PrimaryId,
-    tx: mpsc::UnboundedSender<(PartitionId, PrimaryId)>,
-}
-
-impl Applied {
-    pub(crate) fn new(
-        partition_id: PartitionId,
-        primary_id: PrimaryId,
-        tx: mpsc::UnboundedSender<(PartitionId, PrimaryId)>,
-    ) -> Self {
-        Self {
-            partition_id,
-            primary_id,
-            tx,
-        }
-    }
-}
-
-impl Drop for Applied {
-    fn drop(&mut self) {
-        _ = self.tx.send((self.partition_id, self.primary_id));
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct State {
     // Dropped first: the index is marked dirty before a full scan sees the change applied.
     dirty: Option<DirtyFlag>,
     info: Info,
-    applied: Option<Applied>,
     #[cfg(any(test, feature = "test-utils"))]
     in_progress_guard: Option<mpsc::Sender<()>>,
 }
@@ -191,7 +163,6 @@ impl ShippingLabel {
         Self(Box::new(State {
             dirty: None,
             info: Info::Empty,
-            applied: None,
             #[cfg(any(test, feature = "test-utils"))]
             in_progress_guard: None,
         }))
@@ -211,7 +182,6 @@ impl ShippingLabel {
                 retry,
                 guard: Guard::Fullscan(guard),
             }),
-            applied: None,
             #[cfg(any(test, feature = "test-utils"))]
             in_progress_guard: None,
         }))
@@ -230,7 +200,6 @@ impl ShippingLabel {
                 retry,
                 guard: Guard::Cdc(timestamp, histogram),
             }),
-            applied: None,
             #[cfg(any(test, feature = "test-utils"))]
             in_progress_guard: None,
         }))
@@ -242,6 +211,7 @@ impl ShippingLabel {
         primary_id: PrimaryId,
         vector: Arc<Vector>,
         retry: Retry,
+        apply: mpsc::UnboundedSender<(PartitionId, PrimaryId)>,
     ) -> Option<Self> {
         let _metrics = self.0.info.extract_guard();
         self.0.info = Info::AddVector(InfoAddVector {
@@ -249,6 +219,7 @@ impl ShippingLabel {
             primary_id,
             vector,
             retry,
+            apply,
             _guard: _metrics,
         });
         Some(self)
@@ -260,6 +231,7 @@ impl ShippingLabel {
         primary_id: PrimaryId,
         document: Arc<String>,
         retry: Retry,
+        apply: mpsc::UnboundedSender<(PartitionId, PrimaryId)>,
     ) -> Option<Self> {
         let _metrics = self.0.info.extract_guard();
         self.0.info = Info::AddDocument(InfoAddDocument {
@@ -267,6 +239,7 @@ impl ShippingLabel {
             primary_id,
             document,
             retry,
+            apply,
             _guard: _metrics,
         });
         Some(self)
@@ -292,7 +265,15 @@ impl ShippingLabel {
         // Dropped first: the index is marked dirty before a full scan sees the change applied.
         self.0.dirty = None;
 
-        self.0.info = Info::Empty;
+        match mem::replace(&mut self.0.info, Info::Empty) {
+            Info::AddVector(info) => {
+                _ = info.apply.send((info.partition_id, info.primary_id));
+            }
+            Info::AddDocument(info) => {
+                _ = info.apply.send((info.partition_id, info.primary_id));
+            }
+            _ => {}
+        }
     }
 
     /// This guard, which also marks its index `dirty` for /metrics when the index drops it, that
@@ -309,7 +290,6 @@ impl ShippingLabel {
         Self(Box::new(State {
             dirty: self.0.dirty.clone(),
             info: Info::Empty,
-            applied: None,
             #[cfg(any(test, feature = "test-utils"))]
             in_progress_guard: self.0.in_progress_guard.clone(),
         }))
@@ -317,14 +297,16 @@ impl ShippingLabel {
 
     /// Attaches `applied`, which tells the monitor the change is applied when the index calls
     /// `applied` or drops this guard, whichever comes first.
-    pub(crate) fn applying(mut self, applied: Applied) -> Self {
-        self.0.applied = Some(applied);
+    pub(crate) fn applying(
+        mut self,
+        apply: mpsc::UnboundedSender<(PartitionId, PrimaryId)>,
+    ) -> Self {
+        match &mut self.0.info {
+            Info::AddVector(info) => info.apply = apply,
+            Info::AddDocument(info) => info.apply = apply,
+            _ => {}
+        }
         self
-    }
-
-    /// Called by an index that holds the guard after applying the change.
-    pub(crate) fn applied(&mut self) {
-        self.0.applied = None;
     }
 
     /// Takes this guard, leaving one that only marks the index (`marker`), so that the later

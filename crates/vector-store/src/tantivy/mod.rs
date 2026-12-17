@@ -730,7 +730,7 @@ where
         &mut self,
         primary_id: PrimaryId,
         document: String,
-        mut shipping_label: ShippingLabel,
+        shipping_label: ShippingLabel,
     ) {
         if !self.can_allocate_memory() {
             return;
@@ -738,7 +738,6 @@ where
         let Some(mutations) = self.get_or_create_queue() else {
             return;
         };
-        shipping_label.applied();
         _ = mutations
             .send(Mutation::Add {
                 primary_id,
