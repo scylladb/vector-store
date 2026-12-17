@@ -190,6 +190,14 @@ fn set_default_field(ast: &mut UserInputAst, field: &str) {
             if let UserInputLeaf::Regex {
                 field: leaf_field @ None,
                 ..
+            }
+            | UserInputLeaf::Range {
+                field: leaf_field @ None,
+                ..
+            }
+            | UserInputLeaf::Set {
+                field: leaf_field @ None,
+                ..
             } = leaf.as_mut()
             {
                 *leaf_field = Some(field.to_string());
@@ -1445,6 +1453,69 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "fts: failed to parse query: Unsupported query: the regexes of a query are too complex"
+        );
+    }
+
+    #[rstest]
+    #[timeout(Duration::from_secs(10))]
+    #[tokio::test]
+    async fn range_query_matches_terms_in_the_range() {
+        let table = make_table_with_keys();
+        let sender = make_sender(table);
+
+        add_doc(&sender, 1, "bear").await;
+        add_doc(&sender, 2, "cat").await;
+        add_doc(&sender, 3, "dog").await;
+        add_doc(&sender, 4, "apple").await;
+
+        let (mut keys, _) = sender
+            .search(
+                make_index_key(),
+                "[b TO d]".into(),
+                Limit::from(std::num::NonZeroUsize::new(10).unwrap()),
+            )
+            .await
+            .unwrap();
+        keys.sort();
+
+        // `bear` and `cat` are in the range, `apple` sorts before `b` and `dog` after `d`.
+        assert_eq!(
+            keys,
+            vec![
+                PrimaryKey::from(vec![CqlValue::BigInt(1)]),
+                PrimaryKey::from(vec![CqlValue::BigInt(2)]),
+            ]
+        );
+    }
+
+    #[rstest]
+    #[timeout(Duration::from_secs(10))]
+    #[tokio::test]
+    async fn set_query_matches_any_of_the_terms() {
+        let table = make_table_with_keys();
+        let sender = make_sender(table);
+
+        add_doc(&sender, 1, "quick fox").await;
+        add_doc(&sender, 2, "lazy dog").await;
+        add_doc(&sender, 3, "quick foxes").await;
+
+        let (mut keys, _) = sender
+            .search(
+                make_index_key(),
+                "IN [fox dog]".into(),
+                Limit::from(std::num::NonZeroUsize::new(10).unwrap()),
+            )
+            .await
+            .unwrap();
+        keys.sort();
+
+        // pk 1 has `fox` and pk 2 has `dog`, but `foxes` in pk 3 is another term.
+        assert_eq!(
+            keys,
+            vec![
+                PrimaryKey::from(vec![CqlValue::BigInt(1)]),
+                PrimaryKey::from(vec![CqlValue::BigInt(2)]),
+            ]
         );
     }
 }
