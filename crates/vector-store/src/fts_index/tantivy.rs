@@ -13,6 +13,8 @@ use tantivy::collector::TopDocs;
 use tantivy::query::QueryParser;
 use tantivy::query::QueryParserError;
 use tantivy::query_grammar;
+use tantivy::query_grammar::UserInputAst;
+use tantivy::query_grammar::UserInputLeaf;
 use tantivy::schema::IndexRecordOption;
 use tantivy::schema::TextFieldIndexing;
 use tantivy::schema::TextOptions;
@@ -55,7 +57,6 @@ use super::actor::FtsSearchR;
 use super::actor::FtsStats;
 use super::actor::FtsStatsR;
 use super::regex::check_regexes;
-use super::regex::set_regex_field;
 
 pub(crate) struct TantivyIndexFactory {
     worker: async_channel::Sender<Worker>,
@@ -170,10 +171,31 @@ fn make_query(
         .map_err(|_| QueryParserError::SyntaxError(query_str.to_string()))
         .and_then(|mut ast| {
             check_regexes(&ast)?;
-            set_regex_field(&mut ast, index.schema().get_field_name(text_field));
+            // The query parser applies its default fields only to terms and phrases.
+            set_default_field(&mut ast, index.schema().get_field_name(text_field));
             query_parser.build_query_from_user_input_ast(ast)
         })
         .map_err(|e| QueryError(format!("fts: failed to parse query: {e}")).into())
+}
+
+fn set_default_field(ast: &mut UserInputAst, field: &str) {
+    match ast {
+        UserInputAst::Clause(clauses) => {
+            for (_, clause) in clauses {
+                set_default_field(clause, field);
+            }
+        }
+        UserInputAst::Boost(boosted, _) => set_default_field(boosted, field),
+        UserInputAst::Leaf(leaf) => {
+            if let UserInputLeaf::Regex {
+                field: leaf_field @ None,
+                ..
+            } = leaf.as_mut()
+            {
+                *leaf_field = Some(field.to_string());
+            }
+        }
+    }
 }
 
 fn find_partition_id(
