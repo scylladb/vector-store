@@ -30,6 +30,7 @@ use crate::vs_index::VsIndexModify;
 use crate::vs_index::VsIndexModifyExt;
 use std::collections::HashSet;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::RwLock;
 use tokio::sync::mpsc;
@@ -61,6 +62,8 @@ impl IndexStatus {
 }
 
 pub(crate) trait IndexDispatch {
+    fn mutations_in_flow(&self) -> impl Future<Output = anyhow::Result<NonZeroUsize>> + Send;
+
     fn commit(&self) -> impl Future<Output = ()> + Send;
 
     fn add_vector(
@@ -103,6 +106,10 @@ pub(crate) trait IndexDispatch {
 }
 
 impl IndexDispatch for mpsc::Sender<VsIndexModify> {
+    async fn mutations_in_flow(&self) -> anyhow::Result<NonZeroUsize> {
+        VsIndexModifyExt::mutations_in_flow(self).await
+    }
+
     async fn commit(&self) {}
 
     async fn add_vector(
@@ -136,6 +143,10 @@ impl IndexDispatch for mpsc::Sender<VsIndexModify> {
 }
 
 impl IndexDispatch for mpsc::Sender<FtsIndex> {
+    async fn mutations_in_flow(&self) -> anyhow::Result<NonZeroUsize> {
+        FtsIndexExt::mutations_in_flow(self).await
+    }
+
     async fn commit(&self) {
         FtsIndexExt::commit(self).await;
     }
@@ -169,6 +180,10 @@ impl IndexDispatch for mpsc::Sender<FtsIndex> {
 }
 
 impl IndexDispatch for mpsc::Sender<PatternIndex> {
+    async fn mutations_in_flow(&self) -> anyhow::Result<NonZeroUsize> {
+        PatternIndexExt::mutations_in_flow(self).await
+    }
+
     async fn commit(&self) {
         PatternIndexExt::commit(self).await;
     }

@@ -9,12 +9,16 @@ use crate::PrimaryKey;
 use crate::ShippingLabel;
 use crate::table::PrimaryId;
 use crate::vs_index::CountR;
+use std::num::NonZeroUsize;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
 pub(crate) type PatternLikeR = anyhow::Result<Vec<PrimaryKey>>;
 
 pub(crate) enum PatternIndex {
+    MutationsInFlow {
+        tx: oneshot::Sender<anyhow::Result<NonZeroUsize>>,
+    },
     AddDocument {
         primary_id: PrimaryId,
         document: String,
@@ -38,6 +42,7 @@ pub(crate) enum PatternIndex {
 }
 
 pub(crate) trait PatternIndexExt {
+    async fn mutations_in_flow(&self) -> anyhow::Result<NonZeroUsize>;
     async fn add_document(
         &self,
         primary_id: PrimaryId,
@@ -55,6 +60,12 @@ pub(crate) trait PatternIndexExt {
 }
 
 impl PatternIndexExt for mpsc::Sender<PatternIndex> {
+    async fn mutations_in_flow(&self) -> anyhow::Result<NonZeroUsize> {
+        let (tx, rx) = oneshot::channel();
+        self.send(PatternIndex::MutationsInFlow { tx }).await?;
+        rx.await?
+    }
+
     async fn add_document(
         &self,
         primary_id: PrimaryId,

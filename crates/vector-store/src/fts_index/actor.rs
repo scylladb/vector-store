@@ -9,6 +9,7 @@ use crate::PrimaryKey;
 use crate::ShippingLabel;
 use crate::table::PrimaryId;
 use crate::vs_index::CountR;
+use std::num::NonZeroUsize;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
@@ -26,6 +27,9 @@ pub(crate) struct FtsStats {
 pub(crate) type FtsStatsR = anyhow::Result<FtsStats>;
 
 pub(crate) enum FtsIndex {
+    MutationsInFlow {
+        tx: oneshot::Sender<anyhow::Result<NonZeroUsize>>,
+    },
     AddDocument {
         primary_id: PrimaryId,
         document: String,
@@ -59,6 +63,7 @@ pub(crate) enum FtsIndex {
 }
 
 pub(crate) trait FtsIndexExt {
+    async fn mutations_in_flow(&self) -> anyhow::Result<NonZeroUsize>;
     async fn add_document(
         &self,
         primary_id: PrimaryId,
@@ -83,6 +88,12 @@ pub(crate) trait FtsIndexExt {
 }
 
 impl FtsIndexExt for mpsc::Sender<FtsIndex> {
+    async fn mutations_in_flow(&self) -> anyhow::Result<NonZeroUsize> {
+        let (tx, rx) = oneshot::channel();
+        self.send(FtsIndex::MutationsInFlow { tx }).await?;
+        rx.await?
+    }
+
     async fn add_document(
         &self,
         primary_id: PrimaryId,

@@ -284,6 +284,9 @@ async fn process(
     client: Arc<OpenSearch>,
 ) {
     match msg {
+        Message::Modify(VsIndexModify::MutationsInFlow { tx }) => {
+            _ = tx.send(Ok(perf::rows_in_flow()));
+        }
         Message::Modify(VsIndexModify::AddVector {
             primary_id,
             embedding,

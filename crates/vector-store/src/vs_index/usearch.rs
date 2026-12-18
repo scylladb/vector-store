@@ -594,7 +594,8 @@ mod operation {
                 Message::Modify(VsIndexModify::RemovePartition { .. }) => todo!(),
                 Message::Search(VsIndexSearch::Ann { .. })
                 | Message::Search(VsIndexSearch::FilteredAnn { .. }) => Mode::Search,
-                Message::Search(VsIndexSearch::Count { .. }) => unreachable!(),
+                Message::Modify(VsIndexModify::MutationsInFlow { .. })
+                | Message::Search(VsIndexSearch::Count { .. }) => unreachable!(),
             }
         }
     }
@@ -834,6 +835,11 @@ where
     T: TableSearch + Send + Sync + 'static,
 {
     match msg {
+        Message::Modify(VsIndexModify::MutationsInFlow { tx }) => {
+            _ = tx.send(Ok(perf::rows_in_flow()));
+            None
+        }
+
         Message::Modify(VsIndexModify::AddVector { partition_id, .. }) => {
             let index_id = partition_id.index_id();
             if let Some(partition) = partitions.get(&partition_id) {
@@ -1078,7 +1084,8 @@ fn process<I, T>(
             ..
         }) => remove(partition, primary_id, &size),
 
-        Message::Modify(VsIndexModify::RemovePartition { .. }) => unreachable!(),
+        Message::Modify(VsIndexModify::MutationsInFlow { .. })
+        | Message::Modify(VsIndexModify::RemovePartition { .. }) => unreachable!(),
     }
 }
 

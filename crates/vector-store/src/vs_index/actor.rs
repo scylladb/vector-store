@@ -15,6 +15,7 @@ use crate::table::PartitionId;
 use crate::table::PrimaryId;
 use scylla::value::CqlValue;
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -42,6 +43,9 @@ pub(crate) fn empty_column_values(
 }
 
 pub enum VsIndexModify {
+    MutationsInFlow {
+        tx: oneshot::Sender<anyhow::Result<NonZeroUsize>>,
+    },
     AddVector {
         partition_id: PartitionId,
         primary_id: PrimaryId,
@@ -86,6 +90,7 @@ pub(super) enum Message {
 }
 
 pub(crate) trait VsIndexModifyExt {
+    async fn mutations_in_flow(&self) -> anyhow::Result<NonZeroUsize>;
     async fn add_vector(
         &self,
         partition_id: PartitionId,
@@ -122,6 +127,12 @@ pub(crate) trait VsIndexSearchExt {
 }
 
 impl VsIndexModifyExt for mpsc::Sender<VsIndexModify> {
+    async fn mutations_in_flow(&self) -> anyhow::Result<NonZeroUsize> {
+        let (tx, rx) = oneshot::channel();
+        self.send(VsIndexModify::MutationsInFlow { tx }).await?;
+        rx.await?
+    }
+
     #[hotpath::measure]
     async fn add_vector(
         &self,

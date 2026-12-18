@@ -240,6 +240,11 @@ where
     B: DiskannBackend,
 {
     match msg {
+        Message::Modify(VsIndexModify::MutationsInFlow { tx }) => {
+            _ = tx.send(Ok(perf::rows_in_flow()));
+            None
+        }
+
         Message::Modify(VsIndexModify::AddVector {
             partition_id,
             ref embedding,
@@ -414,6 +419,7 @@ async fn process<T, B>(
 
         Message::Search(VsIndexSearch::FilteredAnn { .. })
         | Message::Search(VsIndexSearch::Count { .. })
+        | Message::Modify(VsIndexModify::MutationsInFlow { .. })
         | Message::Modify(VsIndexModify::RemovePartition { .. }) => {
             unreachable!()
         }
