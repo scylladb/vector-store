@@ -708,6 +708,27 @@ fn restriction_columns(
     (equality, range)
 }
 
+fn text_restrictions(filter: &Option<httpapi::PostIndexAnnFilter>) -> indexes::TextRestrictions {
+    let restrictions = filter
+        .as_ref()
+        .map(|filter| filter.restrictions.as_slice())
+        .unwrap_or_default();
+    if restrictions.is_empty() {
+        return indexes::TextRestrictions::None;
+    }
+    restrictions
+        .iter()
+        .map(|restriction| match restriction {
+            httpapi::PostIndexAnnRestriction::Eq { lhs, .. } => Some(lhs.as_ref().into()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .map_or(
+            indexes::TextRestrictions::Other,
+            indexes::TextRestrictions::Equality,
+        )
+}
+
 impl From<distance::DistanceValue> for httpapi::Distance {
     fn from(v: distance::DistanceValue) -> Self {
         Self::from(<distance::DistanceValue as Into<f32>>::into(v))
@@ -809,14 +830,14 @@ async fn post_index_ann(
         );
         let (routed_key, index, primary_key_columns, filtering_columns, table_columns) =
             match best_index_state {
-            indexes::BestIndexState::Serving {
+            indexes::BestIndexState::Serving(indexes::BestVsIndex {
                 key: routed_key,
                 index,
                 needs_filtering,
                 primary_key_columns,
                 filtering_columns,
                 table_columns,
-            } => {
+            }) => {
                 if matches!(needs_filtering, indexes::NeedsFiltering::Yes(_)) && !allow_filtering {
                     timer.observe_duration();
 
@@ -1046,6 +1067,46 @@ async fn check_index_serving<T>(
     }
 }
 
+/// Unwraps the index a full-text or pattern query was routed to, or answers why none serves it.
+#[allow(clippy::result_large_err)]
+async fn check_best_text_index<I>(
+    best_index_state: indexes::BestIndexState<indexes::BestTextIndex<I>>,
+    state: &RoutesInnerState,
+    index_key: &IndexKey,
+    index_kind: &str,
+    route_name: &str,
+) -> Result<indexes::BestTextIndex<I>, Response> {
+    let (keyspace, index_name) = (index_key.keyspace(), index_key.index());
+    let serving_or_progress = match best_index_state {
+        indexes::BestIndexState::Serving(best_index) => Ok(best_index),
+        indexes::BestIndexState::NotServing(progress) => Err(progress),
+        indexes::BestIndexState::NoMatchingIndex => {
+            let msg = format!(
+                "The {index_kind} index {keyspace}.{index_name} and/or other {index_kind} indexes \
+                defined on the same target don't support provided restrictions \
+                (or lack thereof)"
+            );
+            debug!("{route_name}: {msg}");
+            return Err((StatusCode::BAD_REQUEST, msg).into_response());
+        }
+        indexes::BestIndexState::NotFound => {
+            return Err(missing_index_response(
+                &state.indexes.read().unwrap(),
+                index_key,
+                route_name,
+            ));
+        }
+    };
+    check_index_serving(
+        serving_or_progress,
+        &state.node_state,
+        &keyspace,
+        &index_name,
+        route_name,
+    )
+    .await
+}
+
 #[utoipa::path(
     post,
     path = "/api/v1/indexes/{keyspace}/{index}/bm25",
@@ -1053,6 +1114,9 @@ async fn check_index_serving<T>(
     description = "Performs a full-text search query against the specified index. \
 Returns primary keys of the documents most relevant to the provided text query, ranked by BM25 score. \
 The maximum number of results is controlled by the optional 'limit' parameter in the payload. \
+By default the query is answered by the newest full-text index on the same column that can serve it: \
+a global index for a query without restrictions, a local index for a query that restricts exactly \
+its partition key columns with '=='. \
 If TLS is enabled on the server, clients must connect using a HTTPS protocol.",
     params(
         ("keyspace" = httpapi::KeyspaceName, Path, description = "The name of the ScyllaDB keyspace containing the index."),
@@ -1067,7 +1131,7 @@ If TLS is enabled on the server, clients must connect using a HTTPS protocol.",
         ),
         (
             status = 400,
-            description = "Bad request. Possible causes: malformed input, unparsable query, or missing required fields.",
+            description = "Bad request. Possible causes: malformed input, unparsable query, missing required fields, or restrictions that no full-text index on the column can serve.",
             content_type = "application/json",
             body = ErrorMessage
         ),
@@ -1121,38 +1185,43 @@ async fn post_index_bm25(
 
     let index_key = IndexKey::new(&keyspace, &index_name);
 
-    let serving_or_progress = {
-        let indexes = state.indexes.read().unwrap();
-        let Some(entry) = indexes.get_fts(&index_key) else {
-            timer.observe_duration();
-
-            return missing_index_response(&indexes, &index_key, "post_index_bm25");
-        };
-        if entry.status() == crate::node_state::IndexStatus::Serving {
-            Ok((entry.index().clone(), entry.primary_key_columns().clone()))
-        } else {
-            Err(entry.progress())
-        }
-    };
-
-    let (fts_sender, primary_key_columns) = match check_index_serving(
-        serving_or_progress,
-        &state.node_state,
-        &keyspace,
-        &index_name,
+    let best_index_state = state.indexes.read().unwrap().best_fts_index(
+        &index_key,
+        &text_restrictions(&request.filter),
+        request.routing,
+    );
+    let indexes::BestTextIndex {
+        key: routed_key,
+        index: fts_sender,
+        primary_key_columns,
+    } = match check_best_text_index(
+        best_index_state,
+        &state,
+        &index_key,
+        "full-text",
         "post_index_bm25",
     )
     .await
     {
-        Ok(serving) => serving,
+        Ok(best_index) => best_index,
         Err(resp) => {
             timer.observe_duration();
             return resp;
         }
     };
 
+    #[cfg(feature = "slow-test-hooks")]
+    state
+        .internals
+        .increment_counter(format!(
+            "bm25-served-request--{}--{}",
+            routed_key.keyspace(),
+            routed_key.index(),
+        ))
+        .await;
+
     let search_result = fts_sender
-        .search(index_key, request.query, request.limit.into())
+        .search(routed_key, request.query, request.limit.into())
         .await;
 
     timer.observe_duration();
@@ -1370,6 +1439,8 @@ The pattern rules are the same as the LIKE operator in ScyllaDB: '%' and '_' are
 '\\' is the escape character, and matching is case-sensitive unless the index was created \
 with 'case_sensitive' set to false. \
 The maximum number of results is controlled by the optional 'limit' parameter in the payload. \
+By default the query is answered by the newest pattern index on the same column. \
+A pattern index does not serve a query with restrictions. \
 If TLS is enabled on the server, clients must connect using a HTTPS protocol.",
     params(
         ("keyspace" = httpapi::KeyspaceName, Path, description = "The name of the ScyllaDB keyspace containing the index."),
@@ -1384,7 +1455,7 @@ If TLS is enabled on the server, clients must connect using a HTTPS protocol.",
         ),
         (
             status = 400,
-            description = "Bad request. Possible causes: malformed input, or missing required fields.",
+            description = "Bad request. Possible causes: malformed input, missing required fields, or a query with restrictions.",
             content_type = "application/json",
             body = ErrorMessage
         ),
@@ -1438,38 +1509,43 @@ async fn post_index_like(
 
     let index_key = IndexKey::new(&keyspace, &index_name);
 
-    let serving_or_progress = {
-        let indexes = state.indexes.read().unwrap();
-        let Some(entry) = indexes.get_pattern(&index_key) else {
-            timer.observe_duration();
-
-            return missing_index_response(&indexes, &index_key, "post_index_like");
-        };
-        if entry.status() == crate::node_state::IndexStatus::Serving {
-            Ok((entry.index().clone(), entry.primary_key_columns().clone()))
-        } else {
-            Err(entry.progress())
-        }
-    };
-
-    let (pattern_sender, primary_key_columns) = match check_index_serving(
-        serving_or_progress,
-        &state.node_state,
-        &keyspace,
-        &index_name,
+    let best_index_state = state.indexes.read().unwrap().best_pattern_index(
+        &index_key,
+        &text_restrictions(&request.filter),
+        request.routing,
+    );
+    let indexes::BestTextIndex {
+        key: routed_key,
+        index: pattern_sender,
+        primary_key_columns,
+    } = match check_best_text_index(
+        best_index_state,
+        &state,
+        &index_key,
+        "pattern",
         "post_index_like",
     )
     .await
     {
-        Ok(sender) => sender,
+        Ok(best_index) => best_index,
         Err(resp) => {
             timer.observe_duration();
             return resp;
         }
     };
 
+    #[cfg(feature = "slow-test-hooks")]
+    state
+        .internals
+        .increment_counter(format!(
+            "like-served-request--{}--{}",
+            routed_key.keyspace(),
+            routed_key.index(),
+        ))
+        .await;
+
     let search_result = pattern_sender
-        .like(index_key, request.pattern, request.limit.into())
+        .like(routed_key, request.pattern, request.limit.into())
         .await;
 
     timer.observe_duration();

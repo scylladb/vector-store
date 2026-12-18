@@ -5,6 +5,7 @@
 
 use crate::common;
 use crate::common::add_table;
+use crate::common::make_index_with_kind;
 use crate::common::make_vs_index;
 use crate::common::ordered_timeuuid;
 use crate::common::setup;
@@ -16,6 +17,8 @@ use httpapi::IndexStatus;
 use httpapi::PostIndexAnnFilter;
 use httpapi::PostIndexAnnRequest;
 use httpapi::PostIndexAnnRestriction;
+use httpapi::PostIndexBm25Request;
+use httpapi::PostIndexLikeRequest;
 use httpclient::HttpClient;
 use reqwest::StatusCode;
 use rstest::rstest;
@@ -27,7 +30,10 @@ use std::time::Duration;
 use vector_store::DbIndexPartitioning;
 use vector_store::DbRow;
 use vector_store::DbValue;
+use vector_store::IndexKind;
 use vector_store::IndexMetadata;
+use vector_store::IndexOptionsFts;
+use vector_store::IndexOptionsPattern;
 use vector_store::NonemptyArc;
 
 const ANN_LIMIT: usize = 5;
@@ -140,12 +146,21 @@ async fn assert_ann_served_by(
     expected: &IndexMetadata,
     request: impl std::future::Future<Output = reqwest::Response>,
 ) -> reqwest::Response {
+    assert_served_by(client, "ann", expected, request).await
+}
+
+async fn assert_served_by(
+    client: &HttpClient,
+    operation: &str,
+    expected: &IndexMetadata,
+    request: impl std::future::Future<Output = reqwest::Response>,
+) -> reqwest::Response {
     client
         .internals_clear_counters()
         .await
         .expect("internals counters must be cleared");
     let counter_name = format!(
-        "ann-served-request--{}--{}",
+        "{operation}-served-request--{}--{}",
         expected.keyspace_name, expected.index_name
     );
     client
@@ -171,7 +186,7 @@ async fn assert_ann_served_by(
     assert_eq!(
         after - before,
         1,
-        "expected ANN request to be served by {}",
+        "expected {operation} request to be served by {}",
         expected.index_name,
     );
     response
@@ -851,4 +866,446 @@ async fn ann_routes_to_global_index_without_pk_restrictions() {
     let response =
         assert_ann_served_by(&client, &global_index, post_ann(&client, &local_index)).await;
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+const TEXT_LIMIT: usize = 5;
+
+fn add_text_table(db: &db_basic::DbBasic) {
+    add_table(
+        db,
+        ["pk".into(), "ck".into()],
+        1,
+        [
+            ("pk".into(), NativeType::Int),
+            ("ck".into(), NativeType::Int),
+            ("content".into(), NativeType::Text),
+        ],
+        [],
+    );
+}
+
+async fn add_text_index(
+    client: &HttpClient,
+    db: &db_basic::DbBasic,
+    name: &str,
+    partitioning: DbIndexPartitioning,
+    version: u32,
+    kind: IndexKind,
+) -> IndexMetadata {
+    let index = make_index_with_kind(
+        name,
+        &["pk", "ck"],
+        1,
+        "content",
+        partitioning,
+        &[],
+        ordered_timeuuid(version),
+        kind,
+    );
+    db.add_index(Index::new(index.clone()).with_range_scan(
+        Token::new(TOKEN_MIN),
+        db_basic::range_scan_fn_documents([(
+            [CqlValue::Int(1), CqlValue::Int(1)],
+            Some("hello world".to_string()),
+            10,
+        )]),
+    ))
+    .unwrap();
+    wait_for_serving(client, &index).await;
+    index
+}
+
+fn fts_kind() -> IndexKind {
+    IndexKind::Fts(IndexOptionsFts::default())
+}
+
+fn pattern_kind() -> IndexKind {
+    IndexKind::Pattern(IndexOptionsPattern::default())
+}
+
+fn local_by_pk() -> DbIndexPartitioning {
+    DbIndexPartitioning::Local(NonemptyArc::new(["pk"]).unwrap())
+}
+
+fn eq(column: &str, value: i32) -> PostIndexAnnRestriction {
+    PostIndexAnnRestriction::Eq {
+        lhs: column.into(),
+        rhs: value.into(),
+    }
+}
+
+fn filter(restrictions: Vec<PostIndexAnnRestriction>) -> Option<PostIndexAnnFilter> {
+    Some(PostIndexAnnFilter {
+        restrictions,
+        allow_filtering: false,
+    })
+}
+
+async fn post_bm25(
+    client: &HttpClient,
+    index: &IndexMetadata,
+    filter: Option<PostIndexAnnFilter>,
+    routing: bool,
+) -> reqwest::Response {
+    client
+        .post_bm25_data(
+            &index.keyspace_name.as_ref().into(),
+            &index.index_name.as_ref().into(),
+            &PostIndexBm25Request {
+                query: "hello".to_string(),
+                filter,
+                limit: NonZeroUsize::new(TEXT_LIMIT).unwrap().into(),
+                routing,
+            },
+        )
+        .await
+}
+
+async fn post_like(
+    client: &HttpClient,
+    index: &IndexMetadata,
+    filter: Option<PostIndexAnnFilter>,
+    routing: bool,
+) -> reqwest::Response {
+    client
+        .post_like_data(
+            &index.keyspace_name.as_ref().into(),
+            &index.index_name.as_ref().into(),
+            &PostIndexLikeRequest {
+                pattern: "hello%".to_string(),
+                filter,
+                limit: NonZeroUsize::new(TEXT_LIMIT).unwrap().into(),
+                routing,
+            },
+        )
+        .await
+}
+
+/// The body ScyllaDB sends for a query without restrictions: no "filter", no "routing".
+async fn post_bare_bm25(client: &HttpClient, index: &IndexMetadata) -> reqwest::Response {
+    let body = serde_json::json!({"query": "hello", "limit": TEXT_LIMIT});
+    client
+        .post_bm25_data(
+            &index.keyspace_name.as_ref().into(),
+            &index.index_name.as_ref().into(),
+            &body,
+        )
+        .await
+}
+
+/// The body ScyllaDB sends for a query without restrictions: no "filter", no "routing".
+async fn post_bare_like(client: &HttpClient, index: &IndexMetadata) -> reqwest::Response {
+    let body = serde_json::json!({"pattern": "hello%", "limit": TEXT_LIMIT});
+    client
+        .post_like_data(
+            &index.keyspace_name.as_ref().into(),
+            &index.index_name.as_ref().into(),
+            &body,
+        )
+        .await
+}
+
+async fn setup_oldest_and_replacement_text(
+    kind: IndexKind,
+) -> (HttpClient, impl Sized, IndexMetadata, IndexMetadata) {
+    let (client, db, keep) = setup().await;
+    add_text_table(&db);
+    let oldest = add_text_index(
+        &client,
+        &db,
+        "oldest",
+        DbIndexPartitioning::Global,
+        1,
+        kind.clone(),
+    )
+    .await;
+    let replacement = add_text_index(
+        &client,
+        &db,
+        "replacement",
+        DbIndexPartitioning::Global,
+        2,
+        kind,
+    )
+    .await;
+    (client, (db, keep), oldest, replacement)
+}
+
+/// The global index is the newer one.
+async fn setup_global_and_local_fts() -> (HttpClient, impl Sized, IndexMetadata, IndexMetadata) {
+    let (client, db, keep) = setup().await;
+    add_text_table(&db);
+    let local = add_text_index(&client, &db, "local", local_by_pk(), 1, fts_kind()).await;
+    let global = add_text_index(
+        &client,
+        &db,
+        "global",
+        DbIndexPartitioning::Global,
+        2,
+        fts_kind(),
+    )
+    .await;
+    (client, (db, keep), global, local)
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+#[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
+async fn bm25_routes_to_newest_serving_index() {
+    crate::enable_tracing();
+    let (client, _keep, oldest, replacement) = setup_oldest_and_replacement_text(fts_kind()).await;
+
+    let response = assert_served_by(
+        &client,
+        "bm25",
+        &replacement,
+        post_bare_bm25(&client, &oldest),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+#[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
+async fn bm25_with_routing_disabled_is_not_rerouted() {
+    crate::enable_tracing();
+    let (client, _keep, oldest, _replacement) = setup_oldest_and_replacement_text(fts_kind()).await;
+
+    let response = assert_served_by(
+        &client,
+        "bm25",
+        &oldest,
+        post_bm25(&client, &oldest, None, false),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+#[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
+async fn bm25_is_not_routed_to_newer_pattern_index_on_same_column() {
+    crate::enable_tracing();
+    let (client, db, _keep) = setup().await;
+    add_text_table(&db);
+    let fts = add_text_index(
+        &client,
+        &db,
+        "fts",
+        DbIndexPartitioning::Global,
+        1,
+        fts_kind(),
+    )
+    .await;
+    add_text_index(
+        &client,
+        &db,
+        "pattern",
+        DbIndexPartitioning::Global,
+        2,
+        pattern_kind(),
+    )
+    .await;
+
+    let response =
+        assert_served_by(&client, "bm25", &fts, post_bm25(&client, &fts, None, true)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+#[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
+async fn bm25_without_restrictions_routes_to_global_index() {
+    crate::enable_tracing();
+    let (client, _keep, global, local) = setup_global_and_local_fts().await;
+
+    let response = assert_served_by(
+        &client,
+        "bm25",
+        &global,
+        post_bm25(&client, &local, None, true),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+/// ScyllaDB sends a filter without restrictions for a query that only allows filtering.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+#[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
+async fn bm25_with_empty_filter_routes_to_global_index() {
+    crate::enable_tracing();
+    let (client, _keep, global, local) = setup_global_and_local_fts().await;
+
+    let empty_filter = Some(PostIndexAnnFilter {
+        restrictions: vec![],
+        allow_filtering: true,
+    });
+    let response = assert_served_by(
+        &client,
+        "bm25",
+        &global,
+        post_bm25(&client, &local, empty_filter, true),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+/// Only the routing is checked: a local full-text index cannot be searched yet.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+#[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
+async fn bm25_with_partition_key_routes_to_local_index() {
+    crate::enable_tracing();
+    let (client, _keep, global, local) = setup_global_and_local_fts().await;
+
+    assert_served_by(
+        &client,
+        "bm25",
+        &local,
+        post_bm25(&client, &global, filter(vec![eq("pk", 1)]), true),
+    )
+    .await;
+}
+
+#[rstest]
+#[case::range_on_partition_key(vec![PostIndexAnnRestriction::Gt { lhs: "pk".into(), rhs: 0.into() }], false)]
+#[case::in_on_partition_key(vec![PostIndexAnnRestriction::In { lhs: "pk".into(), rhs: vec![1.into()] }], false)]
+#[case::tuple_on_partition_key(vec![PostIndexAnnRestriction::EqTuple { lhs: vec!["pk".into()], rhs: vec![1.into()] }], false)]
+#[case::other_column_only(vec![eq("ck", 1)], false)]
+#[case::partition_key_and_other_column(vec![eq("pk", 1), eq("ck", 1)], false)]
+#[case::allow_filtering(vec![eq("pk", 1), eq("ck", 1)], true)]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+async fn bm25_with_restrictions_no_index_serves_is_rejected(
+    #[case] restrictions: Vec<PostIndexAnnRestriction>,
+    #[case] allow_filtering: bool,
+) {
+    crate::enable_tracing();
+    let (client, _keep, global, _local) = setup_global_and_local_fts().await;
+
+    let filter = Some(PostIndexAnnFilter {
+        restrictions,
+        allow_filtering,
+    });
+    let response = post_bm25(&client, &global, filter, true).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+async fn bm25_with_routing_disabled_is_rejected_by_index_not_serving_restrictions() {
+    crate::enable_tracing();
+    let (client, _keep, global, local) = setup_global_and_local_fts().await;
+
+    let response = post_bm25(&client, &global, filter(vec![eq("pk", 1)]), false).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = post_bm25(&client, &local, None, false).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+#[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
+async fn like_routes_to_newest_serving_index() {
+    crate::enable_tracing();
+    let (client, _keep, oldest, replacement) =
+        setup_oldest_and_replacement_text(pattern_kind()).await;
+
+    let response = assert_served_by(
+        &client,
+        "like",
+        &replacement,
+        post_bare_like(&client, &oldest),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+#[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
+async fn like_with_routing_disabled_is_not_rerouted() {
+    crate::enable_tracing();
+    let (client, _keep, oldest, _replacement) =
+        setup_oldest_and_replacement_text(pattern_kind()).await;
+
+    let response = assert_served_by(
+        &client,
+        "like",
+        &oldest,
+        post_like(&client, &oldest, None, false),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+#[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
+async fn like_is_not_routed_to_newer_fts_index_on_same_column() {
+    crate::enable_tracing();
+    let (client, db, _keep) = setup().await;
+    add_text_table(&db);
+    let pattern = add_text_index(
+        &client,
+        &db,
+        "pattern",
+        DbIndexPartitioning::Global,
+        1,
+        pattern_kind(),
+    )
+    .await;
+    add_text_index(
+        &client,
+        &db,
+        "fts",
+        DbIndexPartitioning::Global,
+        2,
+        fts_kind(),
+    )
+    .await;
+
+    let response = assert_served_by(
+        &client,
+        "like",
+        &pattern,
+        post_like(&client, &pattern, None, true),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[rstest]
+#[case::partition_key(vec![eq("pk", 1)], false)]
+#[case::range(vec![PostIndexAnnRestriction::Gt { lhs: "ck".into(), rhs: 0.into() }], false)]
+#[case::allow_filtering(vec![eq("ck", 1)], true)]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+async fn like_with_restrictions_is_rejected(
+    #[case] restrictions: Vec<PostIndexAnnRestriction>,
+    #[case] allow_filtering: bool,
+) {
+    crate::enable_tracing();
+    let (client, _keep, oldest, _replacement) =
+        setup_oldest_and_replacement_text(pattern_kind()).await;
+
+    let filter = Some(PostIndexAnnFilter {
+        restrictions,
+        allow_filtering,
+    });
+    let response = post_like(&client, &oldest, filter, true).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
