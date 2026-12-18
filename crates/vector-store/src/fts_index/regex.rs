@@ -12,28 +12,6 @@ use tantivy::query::QueryParserError;
 use tantivy::query_grammar::UserInputAst;
 use tantivy::query_grammar::UserInputLeaf;
 
-/// Sets `field` on every regex in `ast` that has no field. tantivy runs a regex only on the field
-/// that the regex names, so without it the regex is rejected.
-pub(super) fn set_regex_field(ast: &mut UserInputAst, field: &str) {
-    match ast {
-        UserInputAst::Clause(clauses) => {
-            for (_, clause) in clauses {
-                set_regex_field(clause, field);
-            }
-        }
-        UserInputAst::Boost(boosted, _) => set_regex_field(boosted, field),
-        UserInputAst::Leaf(leaf) => {
-            if let UserInputLeaf::Regex {
-                field: regex_field, ..
-            } = leaf.as_mut()
-                && regex_field.is_none()
-            {
-                *regex_field = Some(field.to_string());
-            }
-        }
-    }
-}
-
 /// Returns an error when a regex of `ast` cannot be parsed, or when the regexes of `ast` are too
 /// costly to compile:
 /// - the query has too many regexes,

@@ -13,6 +13,8 @@ use tantivy::collector::TopDocs;
 use tantivy::query::QueryParser;
 use tantivy::query::QueryParserError;
 use tantivy::query_grammar;
+use tantivy::query_grammar::UserInputAst;
+use tantivy::query_grammar::UserInputLeaf;
 use tantivy::schema::IndexRecordOption;
 use tantivy::schema::TextFieldIndexing;
 use tantivy::schema::TextOptions;
@@ -55,7 +57,6 @@ use super::actor::FtsSearchR;
 use super::actor::FtsStats;
 use super::actor::FtsStatsR;
 use super::regex::check_regexes;
-use super::regex::set_regex_field;
 
 pub(crate) struct TantivyIndexFactory {
     worker: async_channel::Sender<Worker>,
@@ -170,10 +171,39 @@ fn make_query(
         .map_err(|_| QueryParserError::SyntaxError(query_str.to_string()))
         .and_then(|mut ast| {
             check_regexes(&ast)?;
-            set_regex_field(&mut ast, index.schema().get_field_name(text_field));
+            // The query parser applies its default fields only to terms and phrases.
+            set_default_field(&mut ast, index.schema().get_field_name(text_field));
             query_parser.build_query_from_user_input_ast(ast)
         })
         .map_err(|e| QueryError(format!("fts: failed to parse query: {e}")).into())
+}
+
+fn set_default_field(ast: &mut UserInputAst, field: &str) {
+    match ast {
+        UserInputAst::Clause(clauses) => {
+            for (_, clause) in clauses {
+                set_default_field(clause, field);
+            }
+        }
+        UserInputAst::Boost(boosted, _) => set_default_field(boosted, field),
+        UserInputAst::Leaf(leaf) => {
+            if let UserInputLeaf::Regex {
+                field: leaf_field @ None,
+                ..
+            }
+            | UserInputLeaf::Range {
+                field: leaf_field @ None,
+                ..
+            }
+            | UserInputLeaf::Set {
+                field: leaf_field @ None,
+                ..
+            } = leaf.as_mut()
+            {
+                *leaf_field = Some(field.to_string());
+            }
+        }
+    }
 }
 
 fn find_partition_id(
@@ -1423,6 +1453,69 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "fts: failed to parse query: Unsupported query: the regexes of a query are too complex"
+        );
+    }
+
+    #[rstest]
+    #[timeout(Duration::from_secs(10))]
+    #[tokio::test]
+    async fn range_query_matches_terms_in_the_range() {
+        let table = make_table_with_keys();
+        let sender = make_sender(table);
+
+        add_doc(&sender, 1, "bear").await;
+        add_doc(&sender, 2, "cat").await;
+        add_doc(&sender, 3, "dog").await;
+        add_doc(&sender, 4, "apple").await;
+
+        let (mut keys, _) = sender
+            .search(
+                make_index_key(),
+                "[b TO d]".into(),
+                Limit::from(std::num::NonZeroUsize::new(10).unwrap()),
+            )
+            .await
+            .unwrap();
+        keys.sort();
+
+        // `bear` and `cat` are in the range, `apple` sorts before `b` and `dog` after `d`.
+        assert_eq!(
+            keys,
+            vec![
+                PrimaryKey::from(vec![CqlValue::BigInt(1)]),
+                PrimaryKey::from(vec![CqlValue::BigInt(2)]),
+            ]
+        );
+    }
+
+    #[rstest]
+    #[timeout(Duration::from_secs(10))]
+    #[tokio::test]
+    async fn set_query_matches_any_of_the_terms() {
+        let table = make_table_with_keys();
+        let sender = make_sender(table);
+
+        add_doc(&sender, 1, "quick fox").await;
+        add_doc(&sender, 2, "lazy dog").await;
+        add_doc(&sender, 3, "quick foxes").await;
+
+        let (mut keys, _) = sender
+            .search(
+                make_index_key(),
+                "IN [fox dog]".into(),
+                Limit::from(std::num::NonZeroUsize::new(10).unwrap()),
+            )
+            .await
+            .unwrap();
+        keys.sort();
+
+        // pk 1 has `fox` and pk 2 has `dog`, but `foxes` in pk 3 is another term.
+        assert_eq!(
+            keys,
+            vec![
+                PrimaryKey::from(vec![CqlValue::BigInt(1)]),
+                PrimaryKey::from(vec![CqlValue::BigInt(2)]),
+            ]
         );
     }
 }
