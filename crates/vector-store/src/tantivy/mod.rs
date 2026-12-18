@@ -55,38 +55,77 @@ pub(crate) const COMMIT_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const MAX_UNCOMMITTED_THRESHOLD: usize = 10_000;
 
 /// Indexing threads shared by the writers of all the indexes, one per worker.
-/// A writer holds one while it lives, so they cap the writers alive at once.
+/// A writer holds at least one while it lives, so they cap the writers alive at once.
 struct IndexingThreads {
     pool: Semaphore,
-    // The write sessions waiting for the thread of a writer.
+    size: usize,
+    // The write sessions waiting for the first thread of a writer.
     waiting: AtomicUsize,
+    // The write sessions alive, each waiting for a writer or holding one.
+    sessions: AtomicUsize,
 }
 
 fn indexing_threads() -> &'static IndexingThreads {
     static THREADS: OnceLock<IndexingThreads> = OnceLock::new();
-    THREADS.get_or_init(|| IndexingThreads {
-        pool: Semaphore::new(perf::num_workers().into()),
-        waiting: AtomicUsize::new(0),
+    THREADS.get_or_init(|| {
+        let size = perf::num_workers().into();
+        IndexingThreads {
+            pool: Semaphore::new(size),
+            size,
+            waiting: AtomicUsize::new(0),
+            sessions: AtomicUsize::new(0),
+        }
     })
 }
 
+/// Counts a write session until dropped.
+struct Counted<'a>(&'a AtomicUsize);
+
+impl<'a> Counted<'a> {
+    fn new(sessions: &'a AtomicUsize) -> Self {
+        sessions.fetch_add(1, Ordering::Relaxed);
+        Self(sessions)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl IndexingThreads {
-    /// Waits for the thread of a writer.
+    /// Counts a write session among those sharing the threads.
+    fn register(&self) -> Counted<'_> {
+        Counted::new(&self.sessions)
+    }
+
+    /// An even share of the threads per write session, rounded down.
+    fn share(&self) -> usize {
+        self.size / self.sessions.load(Ordering::Relaxed)
+    }
+
+    /// Waits for the first thread of a writer and adds the free ones, up to its share.
     async fn acquire(&self) -> SemaphorePermit<'_> {
-        struct Waiting<'a>(&'a AtomicUsize);
-
-        impl Drop for Waiting<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::Relaxed);
+        let mut thread = match self.pool.try_acquire() {
+            Ok(thread) => thread,
+            Err(_) => {
+                let _waiting = Counted::new(&self.waiting);
+                self.pool.acquire().await.unwrap()
             }
+        };
+        while thread.num_permits() < self.share() {
+            let Ok(extra) = self.pool.try_acquire() else {
+                break;
+            };
+            thread.merge(extra);
         }
+        thread
+    }
 
-        if let Ok(thread) = self.pool.try_acquire() {
-            return thread;
-        }
-        self.waiting.fetch_add(1, Ordering::Relaxed);
-        let _waiting = Waiting(&self.waiting);
-        self.pool.acquire().await.unwrap()
+    /// Whether any of the shared threads is held by no writer.
+    fn has_free(&self) -> bool {
+        self.pool.available_permits() > 0
     }
 
     /// Whether a write session waits for a thread, all of which the writers alive hold.
@@ -492,10 +531,11 @@ fn apply(index: &Index, key: &IndexKey, writer: &mut Writer, mutations: Vec<Muta
 
 /// Flushes the buffered changes of the index, in turns. A turn waits
 /// for an indexing thread and creates a writer. Tantivy merges the segments of the index
-/// while the writer lives, so the writer stays until nothing is left to merge. When other
-/// sessions wait for a thread, the turn ends after a commit instead, once the merges
-/// of the writer are done, so that the sessions take turns. Only the flushes run
-/// on the worker; the session itself waits without blocking a worker thread.
+/// while the writer lives, so the writer stays until nothing is left to merge. The turn ends
+/// after a commit instead, once the merges of the writer are done, when the writer holds
+/// more threads than its share while another session waits for one, or fewer while some
+/// are free. Only the flushes run on the worker; the session itself waits without
+/// blocking a worker thread.
 async fn write_session(
     index: Arc<Index>,
     key: IndexKey,
@@ -507,9 +547,10 @@ async fn write_session(
         session.state == WriteSessionState::Requested || session.mutations.len() >= commit_threshold
     };
     let threads = indexing_threads();
+    let _session = threads.register();
 
     loop {
-        // The indexing thread of the writer, held from before the writer is created until after
+        // The indexing threads of the writer, held from before the writer is created until after
         // it is dropped.
         let thread = tokio::select! {
             biased;
@@ -564,8 +605,18 @@ async fn write_session(
                 }
             }
             // After a failed commit the writer keeps its documents to commit them again.
-            let gives_way = threads.awaited() && writer.uncommitted_docs() == 0;
-            if !ready(&index) || index.handle.is_closed() || gives_way {
+            let committed = writer.uncommitted_docs() == 0;
+            // The share changes as other sessions start and end.
+            // A writer above its share gives its threads up for a session that waits for one.
+            // A writer below its share ends its turn when threads are free and no session waits.
+            let share = threads.share();
+            let awaited = threads.awaited();
+            let gives_way = awaited && thread.num_permits() > share;
+            let takes_more = !awaited && thread.num_permits() < share && threads.has_free();
+            if !ready(&index)
+                || index.handle.is_closed()
+                || (committed && (gives_way || takes_more))
+            {
                 break;
             }
         }
