@@ -13,6 +13,7 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt;
 use tracing_subscriber::prelude::*;
 use vector_store::ConfigManager;
+use vector_store::DotenvPrecedence;
 use vector_store::HttpServerExt;
 use vector_store::Info;
 use vector_store::TracingOutput;
@@ -21,19 +22,22 @@ use vector_store::TracingOutput;
 #[clap(version)]
 struct Args {}
 
-fn dotenvy_to_std_var(key: &str) -> anyhow::Result<String> {
-    Ok(dotenvy::var(key)?)
+fn env_var(key: &str) -> anyhow::Result<String> {
+    Ok(std::env::var(key)?)
 }
 
 fn main() -> anyhow::Result<()> {
-    // Initialize logging early, before loading configuration, disable colors will be read twice
-    let disable_colors: bool = dotenvy::var("VECTOR_STORE_DISABLE_COLORS")
-        .unwrap_or("false".to_string())
-        .trim()
-        .parse()
-        .or(Err(anyhow!(
-            "Unable to parse VECTOR_STORE_DISABLE_COLORS env (true/false)"
-        )))?;
+    // Load the .env file first, because it can set the variables that configure logging. This is
+    // the only place it is loaded at startup; what happened is logged once logging is set up.
+    let dotenv = vector_store::load_dotenv(DotenvPrecedence::ProcessEnvironment);
+
+    // Initialize logging early, before loading configuration, disable colors will be read twice.
+    // An invalid value counts as unset here: load_config below rejects it, after the .env file
+    // it may have come from is logged.
+    let disable_colors: bool = env_var("VECTOR_STORE_DISABLE_COLORS")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(false);
 
     // When stdout is connected to the journal (e.g. running as a systemd service), prefix each
     // line with the syslog priority of its level, so that journald stores it at that priority.
@@ -59,10 +63,10 @@ fn main() -> anyhow::Result<()> {
         .install_default()
         .expect("install aws-lc-rs crypto provider");
 
-    _ = dotenvy::dotenv();
+    dotenv.log();
 
     // Load configuration early to get disable_colors for logging setup
-    let config_future = vector_store::load_config(dotenvy_to_std_var);
+    let config_future = vector_store::load_config(env_var);
     let loaded_config = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -79,7 +83,7 @@ fn main() -> anyhow::Result<()> {
     vector_store::block_on(threads, async move || {
         let (config_manager, config_receivers) = ConfigManager::new(loaded_config).await?;
         // Start SIGHUP handler now that we're in the Tokio runtime
-        config_manager.start(dotenvy_to_std_var);
+        config_manager.start(env_var);
 
         let db_driver = vector_store::new_db_driver();
         let (server, _mtls) = vector_store::run(db_driver, config_receivers).await?;
