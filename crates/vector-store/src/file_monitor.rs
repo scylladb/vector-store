@@ -8,33 +8,27 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::Hash;
 use std::hash::Hasher;
 use std::path::Path;
-use std::path::PathBuf;
 use std::time::Duration;
 use tokio::time::Interval;
 use tokio::time::MissedTickBehavior;
 
 /// Monitors one file and detects content changes with a stable in-memory hash.
 pub(crate) struct FileMonitor {
-    path: Option<PathBuf>,
     last_content_hash: Option<u64>,
 }
 
 impl FileMonitor {
-    pub(crate) async fn new(path: Option<PathBuf>) -> Self {
-        let last_content_hash = Self::read_content_hash(path.as_deref()).await;
-        Self {
-            path,
-            last_content_hash,
-        }
+    pub(crate) async fn new(path: Option<&Path>) -> Self {
+        let last_content_hash = Self::read_content_hash(path).await;
+        Self { last_content_hash }
     }
 
-    pub(crate) async fn update(&mut self, path: Option<PathBuf>) {
-        self.path = path;
-        self.last_content_hash = Self::read_content_hash(self.path.as_deref()).await;
+    pub(crate) async fn update(&mut self, path: Option<&Path>) {
+        self.last_content_hash = Self::read_content_hash(path).await;
     }
 
-    pub(crate) async fn has_changes(&self) -> bool {
-        let current_hash = Self::read_content_hash(self.path.as_deref()).await;
+    pub(crate) async fn has_changes(&self, path: Option<&Path>) -> bool {
+        let current_hash = Self::read_content_hash(path).await;
         current_hash != self.last_content_hash
     }
 
@@ -62,18 +56,20 @@ impl TlsFilesMonitor {
         // Skip the first immediate tick so the first check happens after the interval.
         check_interval.tick().await;
         Self {
-            cert: FileMonitor::new(config.tls_cert_path.clone()).await,
-            key: FileMonitor::new(config.tls_key_path.clone()).await,
-            ca_cert: FileMonitor::new(config.mtls_ca_cert_path.clone()).await,
+            cert: FileMonitor::new(config.tls_cert_path.as_deref()).await,
+            key: FileMonitor::new(config.tls_key_path.as_deref()).await,
+            ca_cert: FileMonitor::new(config.mtls_ca_cert_path.as_deref()).await,
             check_interval,
         }
     }
 
-    /// Update tracked paths and content hashes from a new config.
+    /// Update content hashes of the TLS files in `config`.
     pub(crate) async fn update(&mut self, config: &Config) {
-        self.cert.update(config.tls_cert_path.clone()).await;
-        self.key.update(config.tls_key_path.clone()).await;
-        self.ca_cert.update(config.mtls_ca_cert_path.clone()).await;
+        self.cert.update(config.tls_cert_path.as_deref()).await;
+        self.key.update(config.tls_key_path.as_deref()).await;
+        self.ca_cert
+            .update(config.mtls_ca_cert_path.as_deref())
+            .await;
     }
 
     /// Wait for the next scheduled check tick. Cancel-safe for use in `tokio::select!`.
@@ -81,11 +77,14 @@ impl TlsFilesMonitor {
         self.check_interval.tick().await;
     }
 
-    /// Check if any TLS file has changed content since the last check.
-    pub(crate) async fn has_changes(&self) -> bool {
-        self.cert.has_changes().await
-            || self.key.has_changes().await
-            || self.ca_cert.has_changes().await
+    /// Check if any TLS file in `config` has changed content since the last check.
+    pub(crate) async fn has_changes(&self, config: &Config) -> bool {
+        self.cert.has_changes(config.tls_cert_path.as_deref()).await
+            || self.key.has_changes(config.tls_key_path.as_deref()).await
+            || self
+                .ca_cert
+                .has_changes(config.mtls_ca_cert_path.as_deref())
+                .await
     }
 }
 
@@ -99,7 +98,7 @@ mod tests {
     async fn tls_file_monitor_no_paths_no_changes() {
         let config = Config::default();
         let monitor = TlsFilesMonitor::new(&config, Duration::from_secs(30)).await;
-        assert!(!monitor.has_changes().await);
+        assert!(!monitor.has_changes(&config).await);
     }
 
     #[tokio::test]
@@ -113,13 +112,13 @@ mod tests {
         };
 
         let monitor = TlsFilesMonitor::new(&config, Duration::from_secs(30)).await;
-        assert!(!monitor.has_changes().await);
+        assert!(!monitor.has_changes(&config).await);
 
         tokio::fs::write(cert_file.path(), "new cert content")
             .await
             .unwrap();
 
-        assert!(monitor.has_changes().await);
+        assert!(monitor.has_changes(&config).await);
     }
 
     #[tokio::test]
@@ -137,10 +136,10 @@ mod tests {
         tokio::fs::write(cert_file.path(), "new cert content")
             .await
             .unwrap();
-        assert!(monitor.has_changes().await);
+        assert!(monitor.has_changes(&config).await);
 
         // Update should reset tracking
         monitor.update(&config).await;
-        assert!(!monitor.has_changes().await);
+        assert!(!monitor.has_changes(&config).await);
     }
 }

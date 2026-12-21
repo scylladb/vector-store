@@ -287,9 +287,9 @@ impl ConfigManager {
                     tls_monitor.update(&updated_config).await;
                 }
                 _ = tls_monitor.tick() => {
-                    if tls_monitor.has_changes().await {
+                    let config = self.config_tx.borrow().as_ref().clone();
+                    if tls_monitor.has_changes(&config).await {
                         tracing::info!("TLS certificate file change detected, reloading...");
-                        let config = self.config_tx.borrow().as_ref().clone();
                         self.send_config(config.clone()).await;
                         tls_monitor.update(&config).await;
                     }
