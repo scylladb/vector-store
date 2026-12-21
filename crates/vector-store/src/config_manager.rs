@@ -284,14 +284,13 @@ impl ConfigManager {
                         }
                     }
                     let updated_config = self.config_tx.borrow().as_ref().clone();
-                    tls_monitor.update(&updated_config).await;
+                    tls_monitor.update_hashes(&updated_config).await;
                 }
                 _ = tls_monitor.tick() => {
                     let config = self.config_tx.borrow().as_ref().clone();
-                    if tls_monitor.has_changes(&config).await {
+                    if tls_monitor.update_hashes(&config).await {
                         tracing::info!("TLS certificate file change detected, reloading...");
-                        self.send_config(config.clone()).await;
-                        tls_monitor.update(&config).await;
+                        self.send_config(config).await;
                     }
                 }
                 _ = check_interval.tick() => {

@@ -23,13 +23,11 @@ impl FileMonitor {
         Self { last_content_hash }
     }
 
-    pub(crate) async fn update(&mut self, path: Option<&Path>) {
-        self.last_content_hash = Self::read_content_hash(path).await;
-    }
-
-    pub(crate) async fn has_changes(&self, path: Option<&Path>) -> bool {
+    pub(crate) async fn update_hash(&mut self, path: Option<&Path>) -> bool {
         let current_hash = Self::read_content_hash(path).await;
-        current_hash != self.last_content_hash
+        let changed = current_hash != self.last_content_hash;
+        self.last_content_hash = current_hash;
+        changed
     }
 
     async fn read_content_hash(path: Option<&Path>) -> Option<u64> {
@@ -63,28 +61,22 @@ impl TlsFilesMonitor {
         }
     }
 
-    /// Update content hashes of the TLS files in `config`.
-    pub(crate) async fn update(&mut self, config: &Config) {
-        self.cert.update(config.tls_cert_path.as_deref()).await;
-        self.key.update(config.tls_key_path.as_deref()).await;
-        self.ca_cert
-            .update(config.mtls_ca_cert_path.as_deref())
-            .await;
-    }
-
     /// Wait for the next scheduled check tick. Cancel-safe for use in `tokio::select!`.
     pub(crate) async fn tick(&mut self) {
         self.check_interval.tick().await;
     }
 
-    /// Check if any TLS file in `config` has changed content since the last check.
-    pub(crate) async fn has_changes(&self, config: &Config) -> bool {
-        self.cert.has_changes(config.tls_cert_path.as_deref()).await
-            || self.key.has_changes(config.tls_key_path.as_deref()).await
-            || self
-                .ca_cert
-                .has_changes(config.mtls_ca_cert_path.as_deref())
-                .await
+    /// Store the content hashes of the TLS files in `config`.
+    /// Returns `true` if any of them changed.
+    pub(crate) async fn update_hashes(&mut self, config: &Config) -> bool {
+        // Check every file, so that a cert and key change found by one check is reported once.
+        let cert_changed = self.cert.update_hash(config.tls_cert_path.as_deref()).await;
+        let key_changed = self.key.update_hash(config.tls_key_path.as_deref()).await;
+        let ca_cert_changed = self
+            .ca_cert
+            .update_hash(config.mtls_ca_cert_path.as_deref())
+            .await;
+        cert_changed || key_changed || ca_cert_changed
     }
 }
 
@@ -97,8 +89,8 @@ mod tests {
     #[tokio::test]
     async fn tls_file_monitor_no_paths_no_changes() {
         let config = Config::default();
-        let monitor = TlsFilesMonitor::new(&config, Duration::from_secs(30)).await;
-        assert!(!monitor.has_changes(&config).await);
+        let mut monitor = TlsFilesMonitor::new(&config, Duration::from_secs(30)).await;
+        assert!(!monitor.update_hashes(&config).await);
     }
 
     #[tokio::test]
@@ -111,35 +103,40 @@ mod tests {
             ..Default::default()
         };
 
-        let monitor = TlsFilesMonitor::new(&config, Duration::from_secs(30)).await;
-        assert!(!monitor.has_changes(&config).await);
+        let mut monitor = TlsFilesMonitor::new(&config, Duration::from_secs(30)).await;
+        assert!(!monitor.update_hashes(&config).await);
 
         tokio::fs::write(cert_file.path(), "new cert content")
             .await
             .unwrap();
 
-        assert!(monitor.has_changes(&config).await);
+        assert!(monitor.update_hashes(&config).await);
     }
 
     #[tokio::test]
-    async fn tls_file_monitor_update_resets_state() {
+    async fn tls_file_monitor_reports_detected_change_once() {
         let mut cert_file = NamedTempFile::new().unwrap();
         writeln!(cert_file, "cert content").unwrap();
-
+        let mut key_file = NamedTempFile::new().unwrap();
+        writeln!(key_file, "key content").unwrap();
         let config = Config {
             tls_cert_path: Some(cert_file.path().to_path_buf()),
+            tls_key_path: Some(key_file.path().to_path_buf()),
             ..Default::default()
         };
-
         let mut monitor = TlsFilesMonitor::new(&config, Duration::from_secs(30)).await;
-
         tokio::fs::write(cert_file.path(), "new cert content")
             .await
             .unwrap();
-        assert!(monitor.has_changes(&config).await);
+        tokio::fs::write(key_file.path(), "new key content")
+            .await
+            .unwrap();
 
-        // Update should reset tracking
-        monitor.update(&config).await;
-        assert!(!monitor.has_changes(&config).await);
+        let first_check = monitor.update_hashes(&config).await;
+        let second_check = monitor.update_hashes(&config).await;
+
+        // The cert and key change is reported by the first check only.
+        assert!(first_check);
+        assert!(!second_check);
     }
 }
