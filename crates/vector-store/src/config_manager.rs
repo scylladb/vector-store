@@ -158,27 +158,6 @@ impl ConfigManager {
         });
     }
 
-    /// Reload configuration from environment variables.
-    /// This will notify all watchers of the configuration change.
-    /// Also checks for changes that require a server restart and logs warnings.
-    pub async fn reload_config(
-        &self,
-        env: impl Fn(&str) -> anyhow::Result<String>,
-    ) -> anyhow::Result<()> {
-        // Get old config before reload
-        let old_config = self.config_tx.borrow().clone();
-
-        // Load new configuration
-        let new_config = load_config(env).await?;
-
-        // Check for restart-required changes
-        self.check_restart_required_changes(&old_config, &new_config);
-
-        self.send_config(new_config).await;
-
-        Ok(())
-    }
-
     async fn send_config(&self, config: Config) {
         match derive_http_config(&config).await {
             Ok(http) => {
@@ -275,16 +254,19 @@ impl ConfigManager {
                         tracing::debug!("No .env file found or error reading it: {}", e);
                     }
 
-                    match self.reload_config(&env).await {
-                        Ok(()) => {
+                    let old_config = self.config_tx.borrow().clone();
+                    match load_config(&env).await {
+                        Ok(config) => {
+                            self.check_restart_required_changes(&old_config, &config);
+                            // Store the TLS file hashes before send_config reads the files.
+                            tls_monitor.update_hashes(&config).await;
+                            self.send_config(config).await;
                             tracing::info!("Configuration reloaded successfully");
                         }
                         Err(e) => {
                             tracing::error!("Failed to reload configuration: {}", e);
                         }
                     }
-                    let updated_config = self.config_tx.borrow().as_ref().clone();
-                    tls_monitor.update_hashes(&updated_config).await;
                 }
                 _ = tls_monitor.tick() => {
                     let config = self.config_tx.borrow().as_ref().clone();
@@ -759,7 +741,8 @@ mod tests {
             ("VECTOR_STORE_URI", "192.168.1.100:7070".into()),
             ("VECTOR_STORE_SCYLLADB_URI", "192.168.1.200:9043".into()),
         ]));
-        config_manager.reload_config(env).await.unwrap();
+        let config = load_config(env).await.unwrap();
+        config_manager.send_config(config).await;
 
         // Wait for change notification
         config_rx.changed().await.unwrap();
@@ -807,7 +790,8 @@ mod tests {
             "VECTOR_STORE_URI",
             "192.168.1.100:8080".into(),
         )]));
-        config_manager.reload_config(env).await.unwrap();
+        let config = load_config(env).await.unwrap();
+        config_manager.send_config(config).await;
 
         // Verify all watchers received the update
         let addr1 = task1.await.unwrap();
