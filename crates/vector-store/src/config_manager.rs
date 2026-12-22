@@ -60,7 +60,7 @@ pub struct ConfigReceivers {
     pub mtls_http: watch::Receiver<Option<Arc<HttpServerConfig>>>,
 }
 
-async fn derive_http_config(config: &Config) -> anyhow::Result<HttpServerConfig> {
+async fn load_http_config(config: &Config) -> anyhow::Result<HttpServerConfig> {
     let tls = match load_server_identity(config).await? {
         Some(identity) => Some(TlsServerConfig::new(&identity)?),
         None => None,
@@ -89,7 +89,7 @@ async fn load_ca_bundle(config: &Config) -> anyhow::Result<Option<tls::CaBundle>
     }
 }
 
-async fn derive_mtls_http_config(config: &Config) -> anyhow::Result<Option<HttpServerConfig>> {
+async fn load_mtls_http_config(config: &Config) -> anyhow::Result<Option<HttpServerConfig>> {
     let ca_bundle = match load_ca_bundle(config).await? {
         Some(bundle) => bundle,
         None => return Ok(None),
@@ -128,8 +128,8 @@ impl ConfigManager {
     /// # Returns
     /// A tuple of (ConfigManager, config receivers)
     pub async fn new(config: Config) -> anyhow::Result<(Self, ConfigReceivers)> {
-        let http = derive_http_config(&config).await?;
-        let mtls_http = derive_mtls_http_config(&config).await?;
+        let http = load_http_config(&config).await?;
+        let mtls_http = load_mtls_http_config(&config).await?;
         let (config_tx, config_rx) = watch::channel(Arc::new(config));
         let (http_config_tx, http_config_rx) = watch::channel(Some(Arc::new(http)));
         let (mtls_http_config_tx, mtls_http_config_rx) = watch::channel(mtls_http.map(Arc::new));
@@ -158,51 +158,36 @@ impl ConfigManager {
         });
     }
 
-    /// Reload configuration from environment variables.
-    /// This will notify all watchers of the configuration change.
-    /// Also checks for changes that require a server restart and logs warnings.
-    pub async fn reload_config(
-        &self,
-        env: impl Fn(&str) -> anyhow::Result<String>,
-    ) -> anyhow::Result<()> {
-        // Get old config before reload
-        let old_config = self.config_tx.borrow().clone();
-
-        // Load new configuration
-        let new_config = load_config(env).await?;
-
-        // Check for restart-required changes
-        self.check_restart_required_changes(&old_config, &new_config);
-
-        self.send_config(new_config).await;
-
-        Ok(())
-    }
-
-    async fn send_config(&self, config: Config) {
-        match derive_http_config(&config).await {
+    /// Returns `false` if an HTTP server config could not be loaded and the previous one is kept.
+    async fn send_config(&self, config: Config) -> bool {
+        let http_loaded = match load_http_config(&config).await {
             Ok(http) => {
                 self.http_config_tx.send(Some(Arc::new(http))).ok();
+                true
             }
             Err(e) => {
                 tracing::error!(
-                    "Failed to derive HTTP server config: {e}. \
+                    "Failed to load HTTP server config: {e}. \
                      Keeping previous HTTP server config to avoid TLS downgrade"
                 );
+                false
             }
-        }
-        match derive_mtls_http_config(&config).await {
+        };
+        let mtls_http_loaded = match load_mtls_http_config(&config).await {
             Ok(mtls_http) => {
                 self.mtls_http_config_tx.send(mtls_http.map(Arc::new)).ok();
+                true
             }
             Err(e) => {
                 tracing::error!(
-                    "Failed to derive mTLS HTTP server config: {e}. \
+                    "Failed to load mTLS HTTP server config: {e}. \
                      Keeping previous mTLS HTTP server config"
                 );
+                false
             }
-        }
+        };
         self.config_tx.send(Arc::new(config)).ok();
+        http_loaded && mtls_http_loaded
     }
 
     /// Check for configuration changes that require a server restart and log warnings.
@@ -264,6 +249,7 @@ impl ConfigManager {
         let initial_config = self.config_tx.borrow().as_ref().clone();
         let mut tls_monitor =
             TlsFilesMonitor::new(&initial_config, tls_file_check_interval(&env)).await;
+        let mut reload_failed = false;
 
         loop {
             tokio::select! {
@@ -275,23 +261,29 @@ impl ConfigManager {
                         tracing::debug!("No .env file found or error reading it: {}", e);
                     }
 
-                    match self.reload_config(&env).await {
-                        Ok(()) => {
+                    let old_config = self.config_tx.borrow().clone();
+                    match load_config(&env).await {
+                        Ok(config) => {
+                            self.check_restart_required_changes(&old_config, &config);
+                            // Store the TLS file hashes before send_config reads the files.
+                            tls_monitor.update_hashes(&config).await;
+                            reload_failed = !self.send_config(config).await;
                             tracing::info!("Configuration reloaded successfully");
                         }
                         Err(e) => {
                             tracing::error!("Failed to reload configuration: {}", e);
                         }
                     }
-                    let updated_config = self.config_tx.borrow().as_ref().clone();
-                    tls_monitor.update(&updated_config).await;
                 }
                 _ = tls_monitor.tick() => {
-                    if tls_monitor.has_changes().await {
+                    let config = self.config_tx.borrow().as_ref().clone();
+                    let changed = tls_monitor.update_hashes(&config).await;
+                    if changed {
                         tracing::info!("TLS certificate file change detected, reloading...");
-                        let config = self.config_tx.borrow().as_ref().clone();
-                        self.send_config(config.clone()).await;
-                        tls_monitor.update(&config).await;
+                    }
+                    if changed || reload_failed {
+                        let failed = !self.send_config(config).await;
+                        reload_failed = failed && changed;
                     }
                 }
                 _ = check_interval.tick() => {
@@ -760,7 +752,8 @@ mod tests {
             ("VECTOR_STORE_URI", "192.168.1.100:7070".into()),
             ("VECTOR_STORE_SCYLLADB_URI", "192.168.1.200:9043".into()),
         ]));
-        config_manager.reload_config(env).await.unwrap();
+        let config = load_config(env).await.unwrap();
+        config_manager.send_config(config).await;
 
         // Wait for change notification
         config_rx.changed().await.unwrap();
@@ -808,7 +801,8 @@ mod tests {
             "VECTOR_STORE_URI",
             "192.168.1.100:8080".into(),
         )]));
-        config_manager.reload_config(env).await.unwrap();
+        let config = load_config(env).await.unwrap();
+        config_manager.send_config(config).await;
 
         // Verify all watchers received the update
         let addr1 = task1.await.unwrap();
@@ -976,5 +970,25 @@ mod tests {
             tls_file_check_interval(&env),
             DEFAULT_TLS_FILE_CHECK_INTERVAL
         );
+    }
+
+    #[tokio::test]
+    async fn send_config_keeps_http_config_when_tls_files_are_invalid() {
+        let (config_manager, receivers) = ConfigManager::new(Config::default()).await.unwrap();
+        let mut cert = NamedTempFile::new().unwrap();
+        writeln!(cert, "not a certificate").unwrap();
+        let mut key = NamedTempFile::new().unwrap();
+        writeln!(key, "not a key").unwrap();
+        let config = Config {
+            tls_cert_path: Some(cert.path().into()),
+            tls_key_path: Some(key.path().into()),
+            ..Config::default()
+        };
+
+        let reloaded = config_manager.send_config(config).await;
+
+        // The reload fails and the HTTP server keeps its previous config.
+        assert!(!reloaded);
+        assert!(!receivers.http.has_changed().unwrap());
     }
 }
