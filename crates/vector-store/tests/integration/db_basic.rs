@@ -56,8 +56,9 @@ use vector_store::PrimaryKey;
 use vector_store::TableName;
 use vector_store::Vector;
 
+/// Opens a range scan, which may fail, and returns its rows, each of which may fail too.
 pub(crate) type RangeScanFn =
-    Box<dyn FnMut() -> mpsc::Receiver<anyhow::Result<DbRow>> + Send + Sync>;
+    Box<dyn FnMut() -> anyhow::Result<mpsc::Receiver<anyhow::Result<DbRow>>> + Send + Sync>;
 
 pub(crate) type CdcScanFn = Box<dyn FnMut() -> mpsc::Receiver<CdcRow> + Send + Sync>;
 
@@ -96,7 +97,7 @@ where
     Box::new(move || {
         let (tx, rx) = mpsc::channel(1);
         let Some(rows) = rows.take() else {
-            return rx;
+            return Ok(rx);
         };
         tokio::spawn(async move {
             for row in rows.into_iter().map(Ok) {
@@ -105,7 +106,7 @@ where
                 }
             }
         });
-        rx
+        Ok(rx)
     })
 }
 
@@ -137,7 +138,7 @@ pub(crate) fn pending_range_scan_fn() -> RangeScanFn {
         tokio::spawn(async move {
             tx.closed().await;
         });
-        rx
+        Ok(rx)
     })
 }
 
@@ -1044,6 +1045,7 @@ impl DbDriver for DbBasic {
                         .and_then(|key| index.range_scans.get_mut(&key))
                 })
                 .map(|range_scan_fn| range_scan_fn())
+                .transpose()?
                 .unwrap_or_else(|| {
                     let (_tx, rx) = mpsc::channel(1);
                     rx

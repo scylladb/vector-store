@@ -112,7 +112,7 @@ async fn memory_limit_during_index_build() {
                     move || {
                         let (tx, rx) = mpsc::channel(VECTOR_COUNT);
                         let Some(mut rx_outer) = rx_outer.take() else {
-                            return rx;
+                            return Ok(rx);
                         };
                         let db = db.clone();
                         let pk_next = Arc::clone(&pk_next);
@@ -140,7 +140,7 @@ async fn memory_limit_during_index_build() {
                             drop(tx_in_progress_guard);
                             while rx_in_progress_guard.recv().await.is_some() {}
                         });
-                        rx
+                        Ok(rx)
                     }
                 }),
             )

@@ -336,7 +336,7 @@ fn range_scan_fn_mpsc(items: mpsc::Receiver<(Vec<CqlValue>, Option<Vector>, i64)
     Box::new(move || {
         let (tx, rx) = mpsc::channel(1);
         let Some(mut items) = items.take() else {
-            return rx;
+            return Ok(rx);
         };
         tokio::spawn(async move {
             while let Some((primary_key, embedding, timestamp)) = items.recv().await {
@@ -354,7 +354,7 @@ fn range_scan_fn_mpsc(items: mpsc::Receiver<(Vec<CqlValue>, Option<Vector>, i64)
                     .await;
             }
         });
-        rx
+        Ok(rx)
     })
 }
 
