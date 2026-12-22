@@ -36,6 +36,7 @@ use crate::vs_index::validator;
 use crate::worker::Worker;
 use crate::worker::WorkerExt;
 use anyhow::anyhow;
+use anyhow::bail;
 use scylla::value::CqlValue;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -311,12 +312,16 @@ struct Simulator {
     keys: RwLock<BTreeSet<PrimaryId>>,
     capacity: AtomicUsize,
     notify: Arc<Notify>,
+    failed_attempts_period: usize,
+    adds: AtomicUsize,
+    removes: AtomicUsize,
 }
 
 impl Simulator {
     const SEARCH_IDX: usize = 0;
     const ADD_REMOVE_IDX: usize = 1;
     const RESERVE_IDX: usize = 2;
+    const FAILED_ATTEMPTS_PERIOD_IDX: usize = 3;
 
     fn new(
         config: Arc<Config>,
@@ -331,6 +336,9 @@ impl Simulator {
             keys: RwLock::new(BTreeSet::new()),
             capacity: AtomicUsize::new(0),
             notify: Arc::new(Notify::new()),
+            failed_attempts_period: 0,
+            adds: AtomicUsize::new(0),
+            removes: AtomicUsize::new(0),
         };
         sim.update(config);
         let notify = Arc::clone(&sim.notify);
@@ -378,6 +386,12 @@ impl Simulator {
             .as_ref()
             .and_then(|vec| vec.get(Self::RESERVE_IDX))
             .unwrap_or(&Duration::ZERO);
+        self.failed_attempts_period = config
+            .usearch_simulator
+            .as_ref()
+            .and_then(|vec| vec.get(Self::FAILED_ATTEMPTS_PERIOD_IDX))
+            .unwrap_or(&Duration::ZERO)
+            .as_secs() as usize;
         info!(
             "usearch simulator config updated: search = {:?}, add_remove = {:?}, reserve = {:?}",
             self.search, self.add_remove, self.reserve
@@ -428,9 +442,19 @@ impl UsearchIndex for RwLock<Simulator> {
         let start = Instant::now();
 
         let sim = self.read().unwrap();
+
+        if sim.failed_attempts_period != 0 {
+            let adds = sim.adds.fetch_add(1, Ordering::Relaxed);
+            if adds.is_multiple_of(sim.failed_attempts_period) {
+                sim.wait_add_remove(start);
+                bail!("simulated add fail");
+            }
+        }
+
         sim.keys.write().unwrap().insert(row_id);
 
         sim.wait_add_remove(start);
+
         Ok(())
     }
 
@@ -439,6 +463,15 @@ impl UsearchIndex for RwLock<Simulator> {
         let start = Instant::now();
 
         let sim = self.read().unwrap();
+
+        if sim.failed_attempts_period != 0 {
+            let removes = sim.removes.fetch_add(1, Ordering::Relaxed);
+            if removes.is_multiple_of(sim.failed_attempts_period) {
+                sim.wait_add_remove(start);
+                bail!("simulated remove fail");
+            }
+        }
+
         let removed = sim.keys.write().unwrap().remove(&row_id);
 
         sim.wait_add_remove(start);
