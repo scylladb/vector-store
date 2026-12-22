@@ -77,6 +77,11 @@ impl WorkerExt for Sender<Worker> {
     }
 }
 
+/// Stack size of a worker thread. Tantivy handles a nested full-text query by recursion, and a
+/// stack overflow aborts the process. The deepest known query that `fts_index::nesting` accepts
+/// takes less than a third of this size on x86_64. The default of 2 MiB is too small for it.
+const STACK_SIZE: usize = 32 * 1024 * 1024;
+
 struct Thread {
     id: usize,
     tx: mpsc::Sender<(Task, oneshot::Sender<thread::Result<()>>)>,
@@ -88,6 +93,7 @@ impl Thread {
 
         Builder::new()
             .name(format!("worker-{id}"))
+            .stack_size(STACK_SIZE)
             .spawn(move || {
                 while let Some((task, tx)) = rx.blocking_recv() {
                     let result = panic::catch_unwind(AssertUnwindSafe(task));

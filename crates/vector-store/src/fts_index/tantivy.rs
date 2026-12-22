@@ -56,6 +56,7 @@ use super::actor::FtsIndex;
 use super::actor::FtsSearchR;
 use super::actor::FtsStats;
 use super::actor::FtsStatsR;
+use super::nesting::check_nesting;
 use super::regex::check_regexes;
 
 pub(crate) struct TantivyIndexFactory {
@@ -167,8 +168,11 @@ fn make_query(
 ) -> anyhow::Result<Box<dyn tantivy::query::Query>> {
     let mut query_parser = QueryParser::for_index(index, vec![text_field]);
     query_parser.allow_regexes();
-    query_grammar::parse_query(query_str)
-        .map_err(|_| QueryParserError::SyntaxError(query_str.to_string()))
+    check_nesting(query_str)
+        .and_then(|()| {
+            query_grammar::parse_query(query_str)
+                .map_err(|_| QueryParserError::SyntaxError(query_str.to_string()))
+        })
         .and_then(|mut ast| {
             check_regexes(&ast)?;
             // The query parser applies its default fields only to terms and phrases.

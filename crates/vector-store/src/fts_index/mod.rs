@@ -5,6 +5,7 @@
 
 mod actor;
 mod factory;
+mod nesting;
 mod regex;
 mod tantivy;
 
