@@ -72,8 +72,10 @@ use tracing::trace;
 use tracing::warn;
 
 type GetTableColumnsR = Arc<HashMap<ColumnName, NativeType>>;
-type RangeScanResult =
-    anyhow::Result<Pin<Box<dyn Stream<Item = DbIndexedRow> + std::marker::Send>>, anyhow::Error>;
+type RangeScanResult = anyhow::Result<
+    Pin<Box<dyn Stream<Item = anyhow::Result<DbIndexedRow>> + std::marker::Send>>,
+    anyhow::Error,
+>;
 
 const START_RETRY_TIMEOUT: Duration = Duration::from_millis(100);
 const RETRY_TIMEOUT_LIMIT: Duration = Duration::from_secs(16);
@@ -691,7 +693,7 @@ impl<T: DbDriver> Statements<T> {
         &self,
         begin: Token,
         end: Token,
-    ) -> anyhow::Result<BoxStream<'static, DbIndexedRow>> {
+    ) -> anyhow::Result<BoxStream<'static, anyhow::Result<DbIndexedRow>>> {
         // last values columns are value and writetime
         let columns_len_expected = self.primary_key_columns.len().get()
             + (self.target_columns.len().get()
@@ -740,12 +742,7 @@ impl<T: DbDriver> Statements<T> {
                     operation: DbIndexedOperation::Upsert(values),
                 })
             })
-            .filter_map(|value| async move {
-                value
-                    .inspect_err(|err| debug!("range_scan_stream: problem with parsing row: {err}"))
-                    .ok()
-                    .flatten()
-            })
+            .filter_map(|row| async move { row.transpose() })
             .boxed())
     }
 }
@@ -754,7 +751,8 @@ impl<T: DbDriver> Statements<T> {
 /// scanned ranges to `concurrency`. Each row is tagged with a `ShippingLabel::fullscan` guard; a
 /// range contributes its number of tokens to `completed_scan_length` once the pipeline has dropped
 /// all of its guards. The future resolves only after every range has been acknowledged this way.
-/// Dropping the returned future aborts in-flight range tasks.
+/// When range scan fails with an error, it will be repeated. Dropping the returned future aborts
+/// in-flight range tasks.
 async fn scan_ranges(
     ranges: impl IntoIterator<Item = (Token, Token)>,
     concurrency: NonZeroUsize,
@@ -767,8 +765,23 @@ async fn scan_ranges(
     let semaphore_capacity = concurrency.get();
     let semaphore = Arc::new(Semaphore::new(semaphore_capacity));
     let mut range_tasks = JoinSet::new();
+    let mut ranges = ranges.into_iter();
 
-    for (begin, end) in ranges {
+    loop {
+        let (begin, end) = if let Some(range) = ranges.next() {
+            range
+        } else {
+            match range_tasks.join_next().await {
+                None => break,
+                Some(Err(err)) => {
+                    error!("full scan range task failed: {err}");
+                    continue;
+                }
+                Some(Ok(Some(range))) => range,
+                Some(Ok(None)) => continue,
+            }
+        };
+
         let permit = Arc::clone(&semaphore).acquire_owned().await.unwrap();
 
         let length = range_length(begin, end);
@@ -780,8 +793,8 @@ async fn scan_ranges(
         let db_driver = db_driver.clone();
         range_tasks.spawn(async move {
             let (tx_in_progress_guard, mut rx_in_progress_guard) = mpsc::channel(1);
-            range_rows
-                .for_each(move |row| {
+            let scan_result = range_rows
+                .try_for_each(move |row| {
                     let tx_indexed_row = tx_indexed_row.clone();
                     let tx_in_progress_guard = tx_in_progress_guard.clone();
                     let db_fetch = db_fetch.clone();
@@ -790,7 +803,7 @@ async fn scan_ranges(
                     async move {
                         let Some(fetch_retry) = db_fetch.reserve_retry().await else {
                             debug!("Missing FetchRetry for index");
-                            return;
+                            return Ok(());
                         };
                         let shipping_label = ShippingLabel::fullscan(
                             row.primary_key.clone(),
@@ -811,10 +824,10 @@ async fn scan_ranges(
                         });
 
                         _ = tx_indexed_row.send((row, shipping_label)).await;
+                        Ok(())
                     }
                 })
                 .await;
-
             // All rows of this range have been sent. Let the next range start now by dropping
             // the permit, then wait for their acknowledgements.
             drop(permit);
@@ -824,14 +837,14 @@ async fn scan_ranges(
                 rx_in_progress_guard.len();
             }
 
-            scan_length.fetch_add(length, Ordering::Relaxed);
+            if let Err(err) = scan_result {
+                warn!("retrying scan range because of: {err:#}");
+                Some((begin, end))
+            } else {
+                scan_length.fetch_add(length, Ordering::Relaxed);
+                None
+            }
         });
-    }
-
-    while let Some(result) = range_tasks.join_next().await {
-        if let Err(err) = result {
-            error!("full scan range task failed: {err}");
-        }
     }
 
     Ok(())
@@ -1506,7 +1519,7 @@ mod tests {
     }
 
     fn single_row_range(begin: Token) -> RangeScanResult {
-        Ok(stream::iter([row(begin.value())]).boxed())
+        Ok(stream::iter([Ok(row(begin.value()))]).boxed())
     }
 
     fn concurrency(n: usize) -> NonZeroUsize {
