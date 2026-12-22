@@ -200,7 +200,11 @@ fn make_query(
 ) -> anyhow::Result<Box<dyn tantivy::query::Query>> {
     let mut query_parser = QueryParser::for_index(index, vec![text_field]);
     query_parser.allow_regexes();
-    query_grammar::parse_query(query_str)
+    // For every word, the parser first tries to read a field name, which ends at a space but not at
+    // other whitespace. Without spaces it would read the rest of the query for each word, which
+    // takes time quadratic in the length of the query. The replacement also applies inside a regex,
+    // where only a comment of the verbose mode, `(?x)`, needs its line break.
+    query_grammar::parse_query(&query_str.replace(['\t', '\r', '\n'], " "))
         .map_err(|_| QueryParserError::SyntaxError(query_str.to_string()))
         .and_then(|mut ast| {
             check_regexes(&ast)?;

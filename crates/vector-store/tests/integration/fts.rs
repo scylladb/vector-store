@@ -25,6 +25,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 use uuid::Uuid;
 use vector_store::ColumnName;
 use vector_store::Config;
@@ -370,6 +371,83 @@ async fn fts_query_over_length_limit_returns_400() {
         .unwrap();
     assert_statuses(100, StatusCode::OK).await;
     assert_statuses(101, StatusCode::BAD_REQUEST).await;
+}
+
+#[tokio::test]
+async fn fts_long_query_with_tabs_or_line_breaks_is_answered_quickly() {
+    crate::enable_tracing();
+
+    // With a parse time quadratic in the length, this many words take minutes.
+    const WORDS: usize = 100_000;
+    const TIMEOUT: Duration = Duration::from_secs(30);
+    let (client, keyspace_name, index_name, _db, (_server, config_tx)) =
+        setup_fts_and_wait([(vec![CqlValue::Int(1)], "a quiet fox", 10)], 1).await;
+    config_tx
+        .config
+        .send(Arc::new(Config {
+            fts_max_query_length: NonZeroUsize::new(10 * WORDS),
+            ..fts_config()
+        }))
+        .unwrap();
+
+    for whitespace in ["\t", "\r", "\n"] {
+        let query = format!("fox{whitespace}").repeat(WORDS);
+        let search = async {
+            let (primary_keys, _) = client
+                .bm25(
+                    &keyspace_name,
+                    &index_name,
+                    query.clone(),
+                    NonZeroUsize::new(10).unwrap().into(),
+                )
+                .await;
+            let highlights = client
+                .highlight(
+                    &keyspace_name,
+                    &index_name,
+                    query.clone(),
+                    vec!["a quiet fox".into()],
+                )
+                .await;
+            (primary_keys, highlights)
+        };
+
+        let (primary_keys, highlights) = tokio::time::timeout(TIMEOUT, search)
+            .await
+            .unwrap_or_else(|_| panic!("timed out with {whitespace:?}"));
+
+        assert_eq!(primary_keys[&"pk".into()], [1], "{whitespace:?}");
+        assert_eq!(
+            highlights[0].as_deref(),
+            Some("a quiet <b>fox</b>"),
+            "{whitespace:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fts_operators_can_be_followed_by_a_line_break() {
+    crate::enable_tracing();
+
+    let (client, keyspace_name, index_name, _db, _hold) = setup_fts_and_wait(
+        [
+            (vec![CqlValue::Int(1)], "a quiet fox", 10),
+            (vec![CqlValue::Int(2)], "a loud fox", 10),
+        ],
+        2,
+    )
+    .await;
+
+    let (primary_keys, _) = client
+        .bm25(
+            &keyspace_name,
+            &index_name,
+            "fox AND\nquiet".into(),
+            NonZeroUsize::new(10).unwrap().into(),
+        )
+        .await;
+
+    assert_eq!(primary_keys[&"pk".into()], [1]);
 }
 
 #[tokio::test]
