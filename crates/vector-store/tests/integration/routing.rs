@@ -120,7 +120,7 @@ async fn post_ann_without_routing_field(
 async fn post_ann_with_filter(
     client: &HttpClient,
     index: &IndexMetadata,
-    filter: PostIndexAnnFilter,
+    filter: impl Into<Option<PostIndexAnnFilter>>,
 ) -> reqwest::Response {
     let keyspace_name = index.keyspace_name.as_ref().into();
     let index_name = index.index_name.as_ref().into();
@@ -129,10 +129,20 @@ async fn post_ann_with_filter(
             &keyspace_name,
             &index_name,
             vec![0.0_f32, 0.0, 0.0].into(),
-            Some(filter),
+            filter.into(),
             NonZeroUsize::new(ANN_LIMIT).unwrap().into(),
         )
         .await
+}
+
+fn filter(
+    restrictions: Vec<PostIndexAnnRestriction>,
+    allow_filtering: bool,
+) -> Option<PostIndexAnnFilter> {
+    Some(PostIndexAnnFilter {
+        restrictions,
+        allow_filtering,
+    })
 }
 
 async fn assert_ann_served_by(
@@ -798,10 +808,15 @@ async fn ann_routes_to_local_index_when_pk_restrictions_match() {
 }
 
 #[rstest]
+#[case::no_restrictions(None)]
+#[case::in_on_partition_key(filter(vec![PostIndexAnnRestriction::In { lhs: "pk".into(), rhs: vec![1.into()] }], true))]
+#[case::tuple_on_partition_key(filter(vec![PostIndexAnnRestriction::EqTuple { lhs: vec!["pk".into()], rhs: vec![1.into()] }], true))]
 #[timeout(Duration::from_secs(10))]
 #[tokio::test]
 #[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
-async fn ann_routes_to_global_index_without_pk_restrictions() {
+async fn ann_routes_to_global_index_without_eq_on_partition_key(
+    #[case] filter: Option<PostIndexAnnFilter>,
+) {
     crate::enable_tracing();
     let (client, db, _keep) = setup().await;
 
@@ -848,7 +863,11 @@ async fn ann_routes_to_global_index_without_pk_restrictions() {
     .unwrap();
     wait_for_serving(&client, &global_index).await;
 
-    let response =
-        assert_ann_served_by(&client, &global_index, post_ann(&client, &local_index)).await;
+    let response = assert_ann_served_by(
+        &client,
+        &global_index,
+        post_ann_with_filter(&client, &local_index, filter),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
 }

@@ -685,19 +685,17 @@ fn restriction_columns(
     let mut range = Vec::new();
     for r in &filter.restrictions {
         match r {
-            httpapi::PostIndexAnnRestriction::Eq { lhs, .. }
-            | httpapi::PostIndexAnnRestriction::In { lhs, .. } => {
-                equality.push(lhs.as_ref().into())
-            }
-            httpapi::PostIndexAnnRestriction::Lt { lhs, .. }
+            // Only a single-column `==` selects the partition of a local index,
+            // so any other restriction counts as a range.
+            httpapi::PostIndexAnnRestriction::Eq { lhs, .. } => equality.push(lhs.as_ref().into()),
+            httpapi::PostIndexAnnRestriction::In { lhs, .. }
+            | httpapi::PostIndexAnnRestriction::Lt { lhs, .. }
             | httpapi::PostIndexAnnRestriction::Lte { lhs, .. }
             | httpapi::PostIndexAnnRestriction::Gt { lhs, .. }
             | httpapi::PostIndexAnnRestriction::Gte { lhs, .. } => range.push(lhs.as_ref().into()),
             httpapi::PostIndexAnnRestriction::EqTuple { lhs, .. }
-            | httpapi::PostIndexAnnRestriction::InTuple { lhs, .. } => {
-                equality.extend(lhs.iter().map(|name| name.as_ref().into()))
-            }
-            httpapi::PostIndexAnnRestriction::LtTuple { lhs, .. }
+            | httpapi::PostIndexAnnRestriction::InTuple { lhs, .. }
+            | httpapi::PostIndexAnnRestriction::LtTuple { lhs, .. }
             | httpapi::PostIndexAnnRestriction::LteTuple { lhs, .. }
             | httpapi::PostIndexAnnRestriction::GtTuple { lhs, .. }
             | httpapi::PostIndexAnnRestriction::GteTuple { lhs, .. } => {
