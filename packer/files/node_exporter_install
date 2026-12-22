@@ -5,13 +5,19 @@
 
 import os
 import sys
-import argparse
 import shlex
+import hashlib
 import argparse
+import tempfile
 import subprocess
 from pathlib import Path
 
 VERSION='1.9.1'
+# from sha256sums.txt of the release; update together with VERSION
+SHA256 = {
+    'amd64': 'becb950ee80daa8ae7331d77966d94a611af79ad0d3307380907e0ec08f5b4e8',
+    'arm64': '848f139986f63232ced83babe3cad1679efdbb26c694737edc1f4fbd27b96203',
+}
 
 INSTALL_DIR='/usr/bin'
 
@@ -29,7 +35,7 @@ def run(cmd, shell=False):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Download and install prometheus node_exporter')
-    parser.add_argument('--arch', default="amd64", help='Architecture to use (amd64/arm64)')
+    parser.add_argument('--arch', default="amd64", choices=sorted(SHA256), help='Architecture to use (amd64/arm64)')
     parser.add_argument('-F', '--force', action='store_true', default=False, help='Force re-installation when node_exporter is already installed')
     args = parser.parse_args()
     force = args.force
@@ -50,12 +56,16 @@ if __name__ == '__main__':
             print('node_exporter already installed, you can use `--force` to force reinstallation')
             sys.exit(1)
 
-    run('curl -L -o /var/tmp/node_exporter.tar.gz https://github.com/prometheus/node_exporter/releases/download/v{version}/node_exporter-{version}.linux-{arch}.tar.gz'.format(version=VERSION, arch=arch))
-    run('tar -xvf /var/tmp/node_exporter.tar.gz  --wildcards --no-anchored -C {install_dir} node_exporter'.format(install_dir=INSTALL_DIR))
-    os.remove('/var/tmp/node_exporter.tar.gz')
-
-    if node_exporter_p.exists():
-        node_exporter_p.unlink()
-    os.rename('{install_dir}/node_exporter-{version}.linux-{arch}/node_exporter'.format(install_dir=INSTALL_DIR, version=VERSION, arch=arch), '/usr/bin/node_exporter')
-    run('rm -rf {install_dir}/node_exporter-{version}.linux-{arch}'.format(install_dir=INSTALL_DIR, version=VERSION, arch=arch))
+    name = 'node_exporter-{version}.linux-{arch}'.format(version=VERSION, arch=arch)
+    with tempfile.TemporaryDirectory(prefix='node-exporter-') as tmp_dir:
+        tar = Path(tmp_dir) / 'node_exporter.tar.gz'
+        # -f so an HTTP error fails here instead of saving the error page
+        run('curl -fsSL --retry 3 --retry-delay 5 -o {tar} https://github.com/prometheus/node_exporter/releases/download/v{version}/{name}.tar.gz'.format(tar=tar, version=VERSION, name=name))
+        digest = hashlib.sha256(tar.read_bytes()).hexdigest()
+        if digest != SHA256[arch]:
+            raise RuntimeError('sha256 mismatch for {name}.tar.gz: expected {expected}, got {got}'.format(name=name, expected=SHA256[arch], got=digest))
+        run('tar -xzf {tar} --no-same-owner -C {tmp_dir} {name}/node_exporter'.format(tar=tar, tmp_dir=tmp_dir, name=name))
+        # the archive's files belong to uid 1001, which a user created later on
+        # the node would get; the binary must be root's
+        run('install -o root -g root -m 0755 {tmp_dir}/{name}/node_exporter {dest}'.format(tmp_dir=tmp_dir, name=name, dest=node_exporter_p))
     print('node_exporter successfully installed')

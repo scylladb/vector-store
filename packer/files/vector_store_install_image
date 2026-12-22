@@ -302,21 +302,13 @@ def install_observability_agents(arch):
         raise RuntimeError('/etc/vector exists; Siren creates it and fails if it holds extra files')
 
 def install_node_exporter(arch):
-    try:
-        run('{_HOME}/node_exporter_install --arch {arch}'.format(arch=arch, _HOME=HOME_DIR,))
-    except Exception as e:
-        print("node_exporter_install failed" + str(e))
-        print(e.output)
-    try:
-        run('cp {_HOME}/node-exporter.service /usr/lib/systemd/system/')
-    except Exception as e:
-        print("could not place node-exporter file in user/lib/systemd" + str(e))
-        print(e.output)
-    try:
-        run('cp {_HOME}/node-exporter-defaults /etc/default/node-exporter')
-    except Exception as e:
-        print("could not place node-exporter defaults file" + str(e))
-        print(e.output)
+    # A failing command raises, so the build fails instead of shipping an image
+    # without node_exporter or with one that did not match its checksum.
+    # systemctl start does not wait for the service, so it does not report one
+    # that exits right away.
+    run('{_HOME}/node_exporter_install --arch {arch}'.format(arch=arch, _HOME=HOME_DIR,))
+    run('cp {_HOME}/node-exporter.service /usr/lib/systemd/system/')
+    run('cp {_HOME}/node-exporter-defaults /etc/default/node-exporter')
     run('systemctl daemon-reload')
     run('systemctl enable node-exporter.service')
     run('systemctl start node-exporter.service')
