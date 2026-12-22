@@ -227,6 +227,7 @@ pub struct Config {
     pub diskann_alpha: Option<DiskannAlpha>,
     pub diskann_max_points: Option<NonZeroUsize>,
     pub diskann_backend: Option<DiskannBackendKind>,
+    pub fts_max_query_length: Option<NonZeroUsize>,
     pub alter_index_simulator: bool,
     pub cql_connection_timeout: Option<Duration>,
     pub cql_keepalive_interval: Option<Duration>,
@@ -262,6 +263,7 @@ impl Default for Config {
             diskann_alpha: None,
             diskann_max_points: None,
             diskann_backend: None,
+            fts_max_query_length: None,
             alter_index_simulator: false,
             disable_colors: false,
             tls_cert_path: None,
@@ -1045,8 +1047,11 @@ pub async fn run(
 
     let index_engine_version = vs_index_factory.index_engine_version();
     let indexes = Arc::new(RwLock::new(Indexes::new()));
-    let fts_index_factory =
-        fts_index::new_fts_index_factory_tantivy(worker.clone(), memory.clone());
+    let fts_index_factory = fts_index::new_fts_index_factory_tantivy(
+        config_receivers.config.clone(),
+        worker.clone(),
+        memory.clone(),
+    );
     let pattern_index_factory = pattern_index::new_factory_tantivy(worker, memory);
     let engine = engine::new(
         db_actor,
