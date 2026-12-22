@@ -229,7 +229,7 @@
             }
           },
           "422": {
-            "description": "Index cannot be served. Possible causes: the index exists in ScyllaDB, but its table has a primary key column of a type Vector Store does not support.",
+            "description": "Unprocessable request. Possible causes: the limit is 0 or over 100000, or the index exists in ScyllaDB, but its table has a primary key column of a type Vector Store does not support.",
             "content": {
               "application/json": {
                 "schema": {
@@ -333,7 +333,7 @@
             }
           },
           "422": {
-            "description": "Index cannot be served. Possible causes: the index exists in ScyllaDB, but its table has a primary key column of a type Vector Store does not support.",
+            "description": "Unprocessable request. Possible causes: the limit is 0 or over 1000, or the index exists in ScyllaDB, but its table has a primary key column of a type Vector Store does not support.",
             "content": {
               "application/json": {
                 "schema": {
@@ -571,7 +571,7 @@
             }
           },
           "422": {
-            "description": "Index cannot be served. Possible causes: the index exists in ScyllaDB, but its table has a primary key column of a type Vector Store does not support.",
+            "description": "Unprocessable request. Possible causes: the limit is 0 or over 1000, or the index exists in ScyllaDB, but its table has a primary key column of a type Vector Store does not support.",
             "content": {
               "application/json": {
                 "schema": {
@@ -956,7 +956,8 @@
       },
       "Limit": {
         "type": "integer",
-        "format": "int32"
+        "format": "int32",
+        "minimum": 1
       },
       "NodeStatus": {
         "type": "string",
@@ -1024,7 +1025,8 @@
             ]
           },
           "limit": {
-            "$ref": "#/components/schemas/Limit"
+            "$ref": "#/components/schemas/Limit",
+            "description": "The maximum number of results, at most 100000."
           },
           "return_columns": {
             "type": "array",
@@ -1382,7 +1384,8 @@
         ],
         "properties": {
           "limit": {
-            "$ref": "#/components/schemas/Limit"
+            "$ref": "#/components/schemas/Limit",
+            "description": "The maximum number of results, at most 1000."
           },
           "query": {
             "type": "string",
@@ -1466,7 +1469,8 @@
         ],
         "properties": {
           "limit": {
-            "$ref": "#/components/schemas/Limit"
+            "$ref": "#/components/schemas/Limit",
+            "description": "The maximum number of results, at most 1000."
           },
           "pattern": {
             "type": "string",
