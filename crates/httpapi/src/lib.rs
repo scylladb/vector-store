@@ -4,8 +4,11 @@
  */
 
 use macros::ToEnumSchema;
+use serde::Deserialize;
+use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
+use serde::de::Error;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -274,6 +277,43 @@ pub struct KeyspaceName(String);
 /// Limit the number of search result
 pub struct Limit(NonZeroUsize);
 
+/// The largest `LIMIT` that ScyllaDB accepts in a search.
+const MAX_QUERY_LIMIT: usize = 1000;
+
+/// The largest limit of an ANN request. ScyllaDB multiplies the `LIMIT` of the query by the
+/// `oversampling` option of the index, which is at most 100.
+pub const MAX_ANN_LIMIT: usize = 100 * MAX_QUERY_LIMIT;
+
+/// The largest limit of a BM25 request.
+pub const MAX_BM25_LIMIT: usize = MAX_QUERY_LIMIT;
+
+/// The largest limit of a LIKE request.
+pub const MAX_LIKE_LIMIT: usize = MAX_QUERY_LIMIT;
+
+fn ann_limit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Limit, D::Error> {
+    limit_up_to(MAX_ANN_LIMIT, deserializer)
+}
+
+fn bm25_limit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Limit, D::Error> {
+    limit_up_to(MAX_BM25_LIMIT, deserializer)
+}
+
+fn like_limit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Limit, D::Error> {
+    limit_up_to(MAX_LIKE_LIMIT, deserializer)
+}
+
+/// Vector and full-text indexes allocate room for `limit` results before they search, so an
+/// unbounded one could abort the process.
+fn limit_up_to<'de, D: Deserializer<'de>>(max: usize, deserializer: D) -> Result<Limit, D::Error> {
+    let limit = Limit::deserialize(deserializer)?;
+    if limit.0.get() > max {
+        return Err(D::Error::custom(format!(
+            "limit {limit} is greater than the maximum of {max}"
+        )));
+    }
+    Ok(limit)
+}
+
 impl ToSchema for Limit {
     fn name() -> Cow<'static, str> {
         Cow::Borrowed("Limit")
@@ -285,6 +325,7 @@ impl PartialSchema for Limit {
         ObjectBuilder::new()
             .schema_type(Type::Integer)
             .format(Some(SchemaFormat::KnownFormat(KnownFormat::Int32)))
+            .minimum(Some(1))
             .into()
     }
 }
@@ -372,7 +413,8 @@ pub enum PostIndexAnnRestriction {
 pub struct PostIndexAnnRequest {
     pub vector: Vector,
     pub filter: Option<PostIndexAnnFilter>,
-    #[serde(default)]
+    /// The maximum number of results, at most 100000.
+    #[serde(default, deserialize_with = "ann_limit")]
     pub limit: Limit,
     /// By default, the query may be routed to a different, better-matching index on the same column. Set to `false` to force the query to be served by exactly the index named in the URL.
     #[serde(default = "default_routing")]
@@ -427,6 +469,45 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ann_request(limit: usize) -> serde_json::Result<PostIndexAnnRequest> {
+        serde_json::from_value(serde_json::json!({"vector": [1.0], "limit": limit}))
+    }
+
+    fn bm25_request(limit: usize) -> serde_json::Result<PostIndexBm25Request> {
+        serde_json::from_value(serde_json::json!({"query": "fox", "limit": limit}))
+    }
+
+    fn like_request(limit: usize) -> serde_json::Result<PostIndexLikeRequest> {
+        serde_json::from_value(serde_json::json!({"pattern": "%fox%", "limit": limit}))
+    }
+
+    #[test]
+    fn limit_is_accepted_up_to_the_maximum_of_the_request() {
+        // ScyllaDB sends 100000 for LIMIT 1000 on an index with oversampling 100.
+        assert_eq!(ann_request(100_000).unwrap().limit.0.get(), 100_000);
+        assert_eq!(bm25_request(1000).unwrap().limit.0.get(), 1000);
+        assert_eq!(like_request(1000).unwrap().limit.0.get(), 1000);
+    }
+
+    #[test]
+    fn limit_of_zero_or_over_the_maximum_of_the_request_is_rejected() {
+        for limit in [0, 100_001, usize::MAX] {
+            assert!(ann_request(limit).is_err(), "ann {limit}");
+        }
+        for limit in [0, 1001, usize::MAX] {
+            assert!(bm25_request(limit).is_err(), "bm25 {limit}");
+            assert!(like_request(limit).is_err(), "like {limit}");
+        }
+    }
+
+    #[test]
+    fn missing_limit_is_the_default() {
+        let request: PostIndexBm25Request =
+            serde_json::from_value(serde_json::json!({"query": "fox"})).unwrap();
+
+        assert_eq!(request.limit.0, Limit::default().0);
+    }
 
     #[test]
     fn non_finite_ann_values_serialize_as_f32_max() {
@@ -498,7 +579,8 @@ pub struct Vector(Vec<f32>);
 pub struct PostIndexBm25Request {
     /// The text query to search for.
     pub query: String,
-    #[serde(default)]
+    /// The maximum number of results, at most 1000.
+    #[serde(default, deserialize_with = "bm25_limit")]
     pub limit: Limit,
 }
 
@@ -530,7 +612,8 @@ pub struct PostIndexHighlightResponse {
 pub struct PostIndexLikeRequest {
     /// The text pattern to search for.
     pub pattern: String,
-    #[serde(default)]
+    /// The maximum number of results, at most 1000.
+    #[serde(default, deserialize_with = "like_limit")]
     pub limit: Limit,
 }
 

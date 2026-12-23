@@ -761,7 +761,7 @@ If TLS is enabled on the server, clients must connect using a HTTPS protocol.",
         ),
         (
             status = 422,
-            description = "Index cannot be served. Possible causes: the index exists in ScyllaDB, but its table has a primary key column of a type Vector Store does not support.",
+            description = "Unprocessable request. Possible causes: the limit is 0 or over 100000, or the index exists in ScyllaDB, but its table has a primary key column of a type Vector Store does not support.",
             content_type = "application/json",
             body = ErrorMessage
         ),
@@ -1085,7 +1085,7 @@ If TLS is enabled on the server, clients must connect using a HTTPS protocol.",
         ),
         (
             status = 422,
-            description = "Index cannot be served. Possible causes: the index exists in ScyllaDB, but its table has a primary key column of a type Vector Store does not support.",
+            description = "Unprocessable request. Possible causes: the limit is 0 or over 1000, or the index exists in ScyllaDB, but its table has a primary key column of a type Vector Store does not support.",
             content_type = "application/json",
             body = ErrorMessage
         ),
@@ -1402,7 +1402,7 @@ If TLS is enabled on the server, clients must connect using a HTTPS protocol.",
         ),
         (
             status = 422,
-            description = "Index cannot be served. Possible causes: the index exists in ScyllaDB, but its table has a primary key column of a type Vector Store does not support.",
+            description = "Unprocessable request. Possible causes: the limit is 0 or over 1000, or the index exists in ScyllaDB, but its table has a primary key column of a type Vector Store does not support.",
             content_type = "application/json",
             body = ErrorMessage
         ),

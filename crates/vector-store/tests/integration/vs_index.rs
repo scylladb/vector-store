@@ -17,6 +17,7 @@ use crate::wait_for;
 use crate::wait_for_value;
 use httpapi::IndexNotReadyReason;
 use httpapi::IndexStatus;
+use httpapi::MAX_ANN_LIMIT;
 use httpapi::PostIndexAnnFilter;
 use httpapi::PostIndexAnnRequest;
 use httpapi::PostIndexAnnResponse;
@@ -877,6 +878,52 @@ async fn ann_returns_bad_request_when_provided_vector_size_is_not_eq_index_dimen
         .await;
 
     assert_eq!(result.status(), StatusCode::BAD_REQUEST);
+}
+
+#[rstest]
+#[case::usearch(usearch_test_config())]
+#[case::diskann(diskann_test_config())]
+#[tokio::test]
+async fn ann_rejects_limit_over_the_maximum(#[case] config: Config) {
+    crate::enable_tracing();
+    let (index, client, _db, _server) = setup_store_and_wait_for_index(
+        config,
+        DbIndexPartitioning::Global,
+        ["pk".into(), "ck".into()],
+        1,
+        [
+            ("pk".to_string().into(), NativeType::Int),
+            ("ck".to_string().into(), NativeType::Text),
+        ],
+        Some(db_basic::range_scan_fn_vectors([(
+            [CqlValue::Int(1), CqlValue::Text("one".to_string())],
+            Some(vec![1., 1., 1.].into()),
+            [],
+            10,
+        )])),
+        None,
+        Some(1),
+    )
+    .await;
+    let keyspace_name = index.keyspace_name.into();
+    let index_name = index.index_name.into();
+
+    for (limit, expected) in [
+        (MAX_ANN_LIMIT, StatusCode::OK),
+        (MAX_ANN_LIMIT + 1, StatusCode::UNPROCESSABLE_ENTITY),
+        (usize::MAX, StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let response = client
+            .post_ann(
+                &keyspace_name,
+                &index_name,
+                vec![1.0, 1.0, 1.0].into(),
+                None,
+                NonZeroUsize::new(limit).unwrap().into(),
+            )
+            .await;
+        assert_eq!(response.status(), expected, "limit {limit}");
+    }
 }
 
 #[rstest]

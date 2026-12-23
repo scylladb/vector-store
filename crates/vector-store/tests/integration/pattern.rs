@@ -13,6 +13,7 @@ use crate::db_basic::Table;
 use crate::wait_for;
 use httpapi::IndexOptions;
 use httpapi::IndexStatus;
+use httpapi::MAX_LIKE_LIMIT;
 use httpapi::PatternIndexOptions;
 use httpapi::PostIndexLikeResponse;
 use httpclient::HttpClient;
@@ -262,6 +263,34 @@ async fn pattern_like_search_returns_matching_keys() {
     assert_eq!(response.status(), StatusCode::OK);
     let response: PostIndexLikeResponse = response.json().await.unwrap();
     assert_eq!(response.primary_keys.get(&"pk".into()).unwrap(), &[1]);
+}
+
+#[tokio::test]
+async fn pattern_like_search_rejects_limit_over_the_maximum() {
+    crate::enable_tracing();
+
+    let (client, keyspace_name, index_name, _db, _hold) = setup_pattern_and_wait(
+        [(vec![CqlValue::Int(1)], "the quick brown fox", 10)],
+        1,
+        IndexOptionsPattern::default(),
+    )
+    .await;
+
+    for (limit, expected) in [
+        (MAX_LIKE_LIMIT, StatusCode::OK),
+        (MAX_LIKE_LIMIT + 1, StatusCode::UNPROCESSABLE_ENTITY),
+        (usize::MAX, StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let response = client
+            .post_like(
+                &keyspace_name,
+                &index_name,
+                "%fox%".into(),
+                NonZeroUsize::new(limit).unwrap().into(),
+            )
+            .await;
+        assert_eq!(response.status(), expected, "limit {limit}");
+    }
 }
 
 #[tokio::test]
