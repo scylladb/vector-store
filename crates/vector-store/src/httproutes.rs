@@ -1067,7 +1067,7 @@ If TLS is enabled on the server, clients must connect using a HTTPS protocol.",
         ),
         (
             status = 400,
-            description = "Bad request. Possible causes: malformed input, unparsable query, or missing required fields.",
+            description = "Bad request. Possible causes: malformed input, unparsable query, a query with more than 500 opening parentheses and NOT operators in total, or missing required fields.",
             content_type = "application/json",
             body = ErrorMessage
         ),
@@ -1227,7 +1227,7 @@ If TLS is enabled on the server, clients must connect using a HTTPS protocol.",
         ),
         (
             status = 400,
-            description = "Bad request. Possible causes: malformed input, unparsable query, missing required fields, or an unknown field nested more than 127 levels deep.",
+            description = "Bad request. Possible causes: malformed input, unparsable query, a query with more than 500 opening parentheses and NOT operators in total, missing required fields, or an unknown field nested more than 127 levels deep.",
             content_type = "application/json",
             body = ErrorMessage
         ),

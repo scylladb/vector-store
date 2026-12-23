@@ -320,6 +320,57 @@ async fn fts_bm25_search_unparsable_query_returns_400() {
 }
 
 #[tokio::test]
+async fn fts_deeply_nested_query_is_answered_or_rejected() {
+    crate::enable_tracing();
+
+    let (client, keyspace_name, index_name, _db, _hold) =
+        setup_fts_and_wait([(vec![CqlValue::Int(1)], "a quiet fox", 10)], 1).await;
+    let nested =
+        |open: &str, close: &str, n: usize| format!("{}fox{}", open.repeat(n), close.repeat(n));
+    // The nesting limit is 500 parentheses and `NOT`s in total.
+    let cases = [
+        (nested("(", ")", 500), StatusCode::OK),
+        (nested("(quiet ", ")", 500), StatusCode::OK),
+        (nested("(quiet ", ")^2", 500), StatusCode::OK),
+        (nested("+(+quiet +", ")", 500), StatusCode::OK),
+        (nested("(quiet NOT ", ")", 250), StatusCode::OK),
+        // The deepest known query for its number of parentheses: each of them adds a boost, a
+        // clause for `OR` and one for `AND`.
+        (nested("(quiet OR quiet AND ", ")^2", 500), StatusCode::OK),
+        (nested("(", ")", 501), StatusCode::BAD_REQUEST),
+        (nested("(quiet NOT ", ")", 251), StatusCode::BAD_REQUEST),
+        // Without the limit, these overflow the stack of the parser.
+        (nested("(", ")", 100_000), StatusCode::BAD_REQUEST),
+        (nested("(", "", 100_000), StatusCode::BAD_REQUEST),
+        (nested("-(", ")", 100_000), StatusCode::BAD_REQUEST),
+        (nested("NOT ", "", 100_000), StatusCode::BAD_REQUEST),
+    ];
+
+    for (query, expected) in cases {
+        let bm25 = client
+            .post_bm25(
+                &keyspace_name,
+                &index_name,
+                query.clone(),
+                NonZeroUsize::new(10).unwrap().into(),
+            )
+            .await;
+        let highlight = client
+            .post_highlight(
+                &keyspace_name,
+                &index_name,
+                query.clone(),
+                vec!["a quiet fox".into()],
+            )
+            .await;
+
+        let start = &query[..query.len().min(20)];
+        assert_eq!(bm25.status(), expected, "bm25 {start}");
+        assert_eq!(highlight.status(), expected, "highlight {start}");
+    }
+}
+
+#[tokio::test]
 async fn fts_bm25_search_returns_503_and_node_bootstrapping_reason_when_index_is_building_during_node_bootstrapping()
  {
     crate::enable_tracing();
