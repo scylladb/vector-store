@@ -114,8 +114,8 @@ else
 
     # The install script's run() prints "Error while running:" for every
     # failed command before raising, and the command with its output on the
-    # next line; some callers catch it and go on (swap, pip, node_exporter,
-    # process_exporter), so the build still succeeds.
+    # next line; some callers catch it and go on (swap, pip, process_exporter),
+    # so the build still succeeds.
     if grep -n -A1 --no-group-separator 'Error while running:' "${log}" > "${out}/image-errors.txt"; then
         fail "provisioning commands failed without failing the build (line numbers in build-cloud-images.txt):"
         cut -c1-200 "${out}/image-errors.txt" | sed 's/^/  /'

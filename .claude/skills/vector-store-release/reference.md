@@ -128,9 +128,8 @@ record. 1.16.0's were `ami-0ba4e0699ab96b9fc` (amd64),
 `ubuntu-minimal-2604-resolute-amd64-v20261107` (GCP).
 
 A green job does not mean every step worked. The install script catches
-the failure of some commands (the swap setup, pip, node_exporter,
-process_exporter), prints it and goes on, so an image can ship without
-swap while the job succeeds. Its `run()` prints `Error while running:` for
+the failure of some commands (the swap setup, pip, process_exporter),
+prints it and goes on, so an image can ship without swap while the job succeeds. Its `run()` prints `Error while running:` for
 every failed command, which is what `check-cloud-images.sh` looks for.
 The siren PR carries only the `us-east-1` AMIs, so a copy missing from
 another region would not show there either; the helper compares each AMI's

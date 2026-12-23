@@ -2,6 +2,8 @@
 Description=Node Exporter
 
 [Service]
+User=node-exporter
+Group=node-exporter
 EnvironmentFile=/etc/default/node-exporter
 ExecStart=/usr/bin/node_exporter $NODE_EXPORTER_ARGS
 
