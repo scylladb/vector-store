@@ -39,6 +39,7 @@ service supports also `.env` files.
 | `VECTOR_STORE_DISKANN_BACKEND`             | Use DiskANN as the indexing engine instead of USearch, on the given data provider: `inmem` (vectors and adjacency in RAM) or `scylla` (exact vectors read back from the base table). | (unset: USearch)         |
 | `VECTOR_STORE_DISKANN_ALPHA`               | DiskANN parameter that controls the trade-off between index quality and build time. | (DiskANN default)                    |
 | `VECTOR_STORE_DISKANN_MAX_POINTS`          | Maximum number of vectors a single DiskANN partition index can hold. | `1M (1_000_000)`                    |
+| `VECTOR_STORE_FTS_MAX_QUERY_LENGTH`        | Maximum length of a full-text query, in characters. A longer query is rejected. A request also limits its query to about 2 MiB, whatever this value is. | `32000`                    |
 | `VECTOR_STORE_ALTER_INDEX_SIMULATOR`       | Enable simulator for missing `ALTER INDEX`. When enable indexes aren't deleted and their version is not checked.                                                                     | `false`                  |
 
 ### Duration values

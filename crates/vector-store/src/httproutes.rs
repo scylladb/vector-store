@@ -1067,7 +1067,7 @@ If TLS is enabled on the server, clients must connect using a HTTPS protocol.",
         ),
         (
             status = 400,
-            description = "Bad request. Possible causes: malformed input, unparsable query, or missing required fields.",
+            description = "Bad request. Possible causes: malformed input, unparsable query, a query longer than `VECTOR_STORE_FTS_MAX_QUERY_LENGTH` characters (32000 by default), or missing required fields.",
             content_type = "application/json",
             body = ErrorMessage
         ),
@@ -1211,7 +1211,7 @@ rarer terms when picking which fragment of a long text to show. \
 Highlights are returned in the same order as the requested documents. \
 A document that matches no query term yields `null`. \
 The body is read as a stream, one document at a time, so it has no overall size limit beyond 640 MiB; \
-the query may be at most 2 MiB and each document 100 MiB, and a request may carry at most 1000 documents. \
+the query may be at most `VECTOR_STORE_FTS_MAX_QUERY_LENGTH` characters (32000 by default) and 2 MiB, each document 100 MiB, and a request may carry at most 1000 documents. \
 `query` has to come before `documents`, so that highlighting can start at the first document. \
 If TLS is enabled on the server, clients must connect using a HTTPS protocol.",
     params(
@@ -1227,7 +1227,7 @@ If TLS is enabled on the server, clients must connect using a HTTPS protocol.",
         ),
         (
             status = 400,
-            description = "Bad request. Possible causes: malformed input, unparsable query, missing required fields, or an unknown field nested more than 127 levels deep.",
+            description = "Bad request. Possible causes: malformed input, unparsable query, a query longer than `VECTOR_STORE_FTS_MAX_QUERY_LENGTH` characters (32000 by default), missing required fields, or an unknown field nested more than 127 levels deep.",
             content_type = "application/json",
             body = ErrorMessage
         ),
