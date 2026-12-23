@@ -805,80 +805,26 @@ async fn post_index_ann(
             &range_cols,
             request.routing,
         );
-        let (routed_key, index, primary_key_columns, filtering_columns, table_columns) =
-            match best_index_state {
-            indexes::BestIndexState::Serving {
-                key: routed_key,
-                index,
-                needs_filtering,
-                primary_key_columns,
-                filtering_columns,
-                table_columns,
-            } => {
-                if matches!(needs_filtering, indexes::NeedsFiltering::Yes(_)) && !allow_filtering {
-                    timer.observe_duration();
-
-                    let msg = format!(
-                        "Index {keyspace}.{index_name} requires ALLOW FILTERING for this query"
-                    );
-                    debug!("post_index_ann: {msg}");
-                    return (StatusCode::BAD_REQUEST, msg).into_response();
-                }
-                (
-                    routed_key,
-                    index,
-                    primary_key_columns,
-                    filtering_columns,
-                    table_columns,
-                )
-            }
-            indexes::BestIndexState::NoMatchingIndex => {
+        let indexes::BestIndex {
+            key: routed_key,
+            index,
+            primary_key_columns,
+            data,
+            ..
+        } = match check_best_index(
+            best_index_state,
+            allow_filtering,
+            &state,
+            &index_key,
+            "vector",
+            "post_index_ann",
+        )
+        .await
+        {
+            Ok(best_index) => best_index,
+            Err(resp) => {
                 timer.observe_duration();
-
-                let msg = format!(
-                    "The vector index {keyspace}.{index_name} and/or other vector indexes \
-                    defined on the same target don't support provided restrictions \
-                    (or lack thereof)"
-                );
-                debug!("post_index_ann: {msg}");
-                return (StatusCode::BAD_REQUEST, msg).into_response();
-            }
-            indexes::BestIndexState::NotServing(progress) => {
-                timer.observe_duration();
-
-                match progress {
-                    Progress::InProgress(percentage) => {
-                        let reason = index_not_ready_reason(
-                            &state.node_state,
-                            &keyspace,
-                            &index_name,
-                            percentage,
-                        )
-                        .await;
-                        debug!(
-                            "post_index_ann: index {keyspace}.{index_name} not ready: {reason:?}"
-                        );
-                        return (StatusCode::SERVICE_UNAVAILABLE, response::Json(reason))
-                            .into_response();
-                    }
-                    Progress::Done => {
-                        let msg = format!(
-                            "Index {keyspace}.{index_name} is not serving, \
-                            but full scan did finish."
-                        );
-                        debug!("post_index_ann: {msg}");
-                        return (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response();
-                    }
-                }
-            }
-            indexes::BestIndexState::NotFound => {
-                timer.observe_duration();
-
-                return missing_index_response(
-                    &state.indexes.read().unwrap(),
-                    &index_key,
-                    "post_index_ann",
-                );
+                return resp;
             }
         };
 
@@ -906,8 +852,8 @@ async fn post_index_ann(
         let search_result = if let Some(filter) = request.filter {
             let filter = match try_from_post_index_ann_filter(
                 filter,
-                filtering_columns.as_slice(),
-                &table_columns,
+                data.filtering_columns.as_slice(),
+                &data.table_columns,
             ) {
                 Ok(filter) => filter,
                 Err(err) => {
@@ -1042,6 +988,58 @@ async fn check_index_serving<T>(
             Err((StatusCode::INTERNAL_SERVER_ERROR, msg).into_response())
         }
     }
+}
+
+/// Unwraps the index a query was routed to, or answers why none serves it.
+#[allow(clippy::result_large_err)]
+async fn check_best_index<I, D>(
+    best_index_state: indexes::BestIndexState<I, D>,
+    allow_filtering: bool,
+    state: &RoutesInnerState,
+    index_key: &IndexKey,
+    index_kind: &str,
+    route_name: &str,
+) -> Result<indexes::BestIndex<I, D>, Response> {
+    let (keyspace, index_name) = (index_key.keyspace(), index_key.index());
+    let serving_or_progress = match best_index_state {
+        indexes::BestIndexState::Serving(best_index) => {
+            if matches!(best_index.needs_filtering, indexes::NeedsFiltering::Yes(_))
+                && !allow_filtering
+            {
+                let msg = format!(
+                    "Index {keyspace}.{index_name} requires ALLOW FILTERING for this query"
+                );
+                debug!("{route_name}: {msg}");
+                return Err((StatusCode::BAD_REQUEST, msg).into_response());
+            }
+            Ok(best_index)
+        }
+        indexes::BestIndexState::NotServing(progress) => Err(progress),
+        indexes::BestIndexState::NoMatchingIndex => {
+            let msg = format!(
+                "The {index_kind} index {keyspace}.{index_name} and/or other {index_kind} indexes \
+                defined on the same target don't support provided restrictions \
+                (or lack thereof)"
+            );
+            debug!("{route_name}: {msg}");
+            return Err((StatusCode::BAD_REQUEST, msg).into_response());
+        }
+        indexes::BestIndexState::NotFound => {
+            return Err(missing_index_response(
+                &state.indexes.read().unwrap(),
+                index_key,
+                route_name,
+            ));
+        }
+    };
+    check_index_serving(
+        serving_or_progress,
+        &state.node_state,
+        &keyspace,
+        &index_name,
+        route_name,
+    )
+    .await
 }
 
 #[utoipa::path(
