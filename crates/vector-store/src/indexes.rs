@@ -61,9 +61,10 @@ impl Ord for NeedsFiltering {
 }
 
 /// Key for grouping indexes that can be routed between each other
-/// (i.e., indexes over the same keyspace, table, and target column).
+/// (i.e., indexes of the same kind over the same keyspace, table, and target column).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RoutingGroupKey {
+    kind: std::mem::Discriminant<IndexKind>,
     keyspace: KeyspaceName,
     table: TableName,
     columns: NonemptyArc<ColumnName>,
@@ -72,11 +73,18 @@ pub(crate) struct RoutingGroupKey {
 impl From<&IndexMetadata> for RoutingGroupKey {
     fn from(metadata: &IndexMetadata) -> Self {
         Self {
+            kind: std::mem::discriminant(&metadata.kind),
             keyspace: metadata.keyspace_name.clone(),
             table: metadata.table_name.clone(),
             columns: metadata.target_columns.clone(),
         }
     }
+}
+
+/// What routing needs to know about a kind of index.
+pub(crate) trait RowFiltering {
+    /// The columns an index can filter rows by. Empty when it has none.
+    fn filtering_columns(&self) -> &[ColumnName];
 }
 
 pub(crate) struct IndexEntry<I, D = ()> {
@@ -86,6 +94,9 @@ pub(crate) struct IndexEntry<I, D = ()> {
     status: IndexStatus,
     progress: Progress,
     primary_key_columns: NonemptyArc<ColumnName>,
+    routing_group: RoutingGroupKey,
+    partitioning: DbIndexPartitioning,
+    version: IndexVersion,
     data: D,
 }
 
@@ -103,24 +114,39 @@ pub(crate) type VsIndexEntry = IndexEntry<VsIndexSearch, VsIndexData>;
 pub(crate) type FtsIndexEntry = IndexEntry<FtsIndex, FtsIndexData>;
 pub(crate) type PatternIndexEntry = IndexEntry<PatternIndex, PatternIndexData>;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct VsIndexData {
-    routing_group: RoutingGroupKey,
-    partitioning: DbIndexPartitioning,
-    filtering_columns: NonemptyArc<ColumnName>,
-    table_columns: Arc<HashMap<ColumnName, NativeType>>,
-    version: IndexVersion,
+    pub(crate) filtering_columns: NonemptyArc<ColumnName>,
+    pub(crate) table_columns: Arc<HashMap<ColumnName, NativeType>>,
     options: crate::IndexOptionsVs,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct FtsIndexData {
     options: crate::IndexOptionsFts,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct PatternIndexData {
     options: crate::IndexOptionsPattern,
+}
+
+impl RowFiltering for VsIndexData {
+    fn filtering_columns(&self) -> &[ColumnName] {
+        self.filtering_columns.as_slice()
+    }
+}
+
+impl RowFiltering for FtsIndexData {
+    fn filtering_columns(&self) -> &[ColumnName] {
+        &[]
+    }
+}
+
+impl RowFiltering for PatternIndexData {
+    fn filtering_columns(&self) -> &[ColumnName] {
+        &[]
+    }
 }
 
 impl<I, D> IndexEntry<I, D> {
@@ -146,10 +172,6 @@ impl<I, D> IndexEntry<I, D> {
 
     pub(crate) fn set_status(&mut self, status: IndexStatus) {
         self.status = status;
-    }
-
-    pub(crate) fn primary_key_columns(&self) -> &NonemptyArc<ColumnName> {
-        &self.primary_key_columns
     }
 }
 
@@ -184,12 +206,12 @@ impl VsIndexEntry {
             status: IndexStatus::Initializing,
             progress,
             primary_key_columns: metadata.primary_key_columns,
+            routing_group,
+            partitioning: metadata.partitioning,
+            version: metadata.version,
             data: VsIndexData {
-                routing_group,
-                partitioning: metadata.partitioning,
                 filtering_columns,
                 table_columns,
-                version: metadata.version,
                 options,
             },
         })
@@ -198,7 +220,9 @@ impl VsIndexEntry {
     pub(crate) fn options(&self) -> &crate::IndexOptionsVs {
         &self.data.options
     }
+}
 
+impl<I, D: RowFiltering> IndexEntry<I, D> {
     /// Computes a routing score for an index given the query's restriction columns.
     ///
     /// Returns `None` when the index cannot serve the query at all. This happens
@@ -213,36 +237,25 @@ impl VsIndexEntry {
         equality_columns: &[ColumnName],
         range_columns: &[ColumnName],
     ) -> Option<NeedsFiltering> {
-        if !equality_columns
-            .iter()
-            .chain(range_columns.iter())
-            .all(|col| self.data.filtering_columns.contains(col))
-        {
-            return None;
-        }
-
-        match &self.data.partitioning {
-            DbIndexPartitioning::Global => {
-                let uncovered = equality_columns.len() + range_columns.len();
-                Some(if uncovered == 0 {
-                    NeedsFiltering::No
-                } else {
-                    NeedsFiltering::Yes(uncovered)
-                })
-            }
+        let uncovered = match &self.partitioning {
+            DbIndexPartitioning::Global => equality_columns.len() + range_columns.len(),
             DbIndexPartitioning::Local(pk_columns) => {
                 if !pk_columns.iter().all(|col| equality_columns.contains(col)) {
                     return None;
                 }
-                let uncovered =
-                    equality_columns.len() - pk_columns.len().get() + range_columns.len();
-                Some(if uncovered == 0 {
-                    NeedsFiltering::No
-                } else {
-                    NeedsFiltering::Yes(uncovered)
-                })
+                equality_columns.len() - pk_columns.len().get() + range_columns.len()
             }
+        };
+        if uncovered == 0 {
+            return Some(NeedsFiltering::No);
         }
+
+        let filtering_columns = self.data.filtering_columns();
+        equality_columns
+            .iter()
+            .chain(range_columns.iter())
+            .all(|col| filtering_columns.contains(col))
+            .then_some(NeedsFiltering::Yes(uncovered))
     }
 }
 
@@ -253,6 +266,7 @@ impl FtsIndexEntry {
         monitor: mpsc::Sender<MonitorItems>,
         db_index: mpsc::Sender<DbIndex>,
     ) -> anyhow::Result<Self> {
+        let routing_group = RoutingGroupKey::from(&metadata);
         let options = *metadata.fts().ok_or_else(|| {
             anyhow::anyhow!("add_index_fts must be called with a fulltext-search index")
         })?;
@@ -264,6 +278,9 @@ impl FtsIndexEntry {
             status: IndexStatus::Initializing,
             progress,
             primary_key_columns: metadata.primary_key_columns,
+            routing_group,
+            partitioning: metadata.partitioning,
+            version: metadata.version,
             data: FtsIndexData { options },
         })
     }
@@ -280,6 +297,7 @@ impl PatternIndexEntry {
         monitor: mpsc::Sender<MonitorItems>,
         db_index: mpsc::Sender<DbIndex>,
     ) -> anyhow::Result<Self> {
+        let routing_group = RoutingGroupKey::from(&metadata);
         let options = *metadata.pattern().ok_or_else(|| {
             anyhow::anyhow!("PatternIndexEntry::new must be called with a pattern index")
         })?;
@@ -291,6 +309,9 @@ impl PatternIndexEntry {
             status: IndexStatus::Initializing,
             progress,
             primary_key_columns: metadata.primary_key_columns,
+            routing_group,
+            partitioning: metadata.partitioning,
+            version: metadata.version,
             data: PatternIndexData { options },
         })
     }
@@ -300,8 +321,8 @@ impl PatternIndexEntry {
     }
 }
 
-/// Result of routing an ANN query to the best matching VS index.
-pub(crate) enum BestIndexState {
+/// Result of routing a query to the best matching index of its kind.
+pub(crate) enum BestIndexState<I, D> {
     /// The requested index does not exist at all.
     NotFound,
     /// The requested index exists but no serving candidate was found.
@@ -309,14 +330,15 @@ pub(crate) enum BestIndexState {
     /// Serving candidates exist but none can handle a query with the given restrictions
     NoMatchingIndex,
     /// A serving candidate was found.
-    Serving {
-        key: IndexKey,
-        index: mpsc::Sender<VsIndexSearch>,
-        primary_key_columns: NonemptyArc<ColumnName>,
-        filtering_columns: NonemptyArc<ColumnName>,
-        table_columns: Arc<HashMap<ColumnName, NativeType>>,
-        needs_filtering: NeedsFiltering,
-    },
+    Serving(BestIndex<I, D>),
+}
+
+pub(crate) struct BestIndex<I, D> {
+    pub(crate) key: IndexKey,
+    pub(crate) index: mpsc::Sender<I>,
+    pub(crate) primary_key_columns: NonemptyArc<ColumnName>,
+    pub(crate) data: D,
+    pub(crate) needs_filtering: NeedsFiltering,
 }
 
 /// An index present in the schema that Vector Store skipped at discovery.
@@ -330,9 +352,9 @@ pub(crate) struct UnsupportedIndexEntry {
 #[derive(Debug)]
 pub(crate) struct Indexes {
     vs_entries: HashMap<IndexKey, VsIndexEntry>,
-    vs_routing: HashMap<RoutingGroupKey, Vec<IndexKey>>,
     fts_entries: HashMap<IndexKey, FtsIndexEntry>,
     pattern_entries: HashMap<IndexKey, PatternIndexEntry>,
+    routing: HashMap<RoutingGroupKey, Vec<IndexKey>>,
     unsupported: HashMap<IndexKey, UnsupportedIndexEntry>,
 }
 
@@ -340,9 +362,9 @@ impl Indexes {
     pub(crate) fn new() -> Self {
         Self {
             vs_entries: HashMap::new(),
-            vs_routing: HashMap::new(),
             fts_entries: HashMap::new(),
             pattern_entries: HashMap::new(),
+            routing: HashMap::new(),
             unsupported: HashMap::new(),
         }
     }
@@ -378,33 +400,40 @@ impl Indexes {
     }
 
     pub(crate) fn insert_vs(&mut self, key: IndexKey, entry: VsIndexEntry) {
-        let routing_group = entry.data.routing_group.clone();
+        let routing_group = entry.routing_group.clone();
         self.vs_entries.insert(key.clone(), entry);
-        self.vs_routing.entry(routing_group).or_default().push(key);
+        self.routing.entry(routing_group).or_default().push(key);
     }
 
     pub(crate) fn insert_fts(&mut self, key: IndexKey, entry: FtsIndexEntry) {
-        self.fts_entries.insert(key, entry);
+        let routing_group = entry.routing_group.clone();
+        self.fts_entries.insert(key.clone(), entry);
+        self.routing.entry(routing_group).or_default().push(key);
     }
 
     pub(crate) fn insert_pattern(&mut self, key: IndexKey, entry: PatternIndexEntry) {
-        self.pattern_entries.insert(key, entry);
+        let routing_group = entry.routing_group.clone();
+        self.pattern_entries.insert(key.clone(), entry);
+        self.routing.entry(routing_group).or_default().push(key);
     }
 
     pub(crate) fn remove(&mut self, key: &IndexKey) -> bool {
-        if let Some(entry) = self.vs_entries.remove(key) {
-            if let Entry::Occupied(mut e) = self.vs_routing.entry(entry.data.routing_group) {
-                e.get_mut().retain(|k| k != key);
-                if e.get().is_empty() {
-                    e.remove();
-                }
-            }
-            true
-        } else if self.fts_entries.remove(key).is_some() {
-            true
+        let routing_group = if let Some(entry) = self.vs_entries.remove(key) {
+            entry.routing_group
+        } else if let Some(entry) = self.fts_entries.remove(key) {
+            entry.routing_group
+        } else if let Some(entry) = self.pattern_entries.remove(key) {
+            entry.routing_group
         } else {
-            self.pattern_entries.remove(key).is_some()
+            return false;
+        };
+        if let Entry::Occupied(mut e) = self.routing.entry(routing_group) {
+            e.get_mut().retain(|k| k != key);
+            if e.get().is_empty() {
+                e.remove();
+            }
         }
+        true
     }
 
     pub(crate) fn get_unsupported(&self, key: &IndexKey) -> Option<&UnsupportedIndexEntry> {
@@ -453,19 +482,20 @@ impl Indexes {
     /// When `routing` is `false`, the only candidate considered is the
     /// requested index itself - the query is served by exactly the named
     /// index, or not at all.
-    pub(crate) fn best_index(
+    fn best_index_in<I, D: RowFiltering + Clone>(
         &self,
+        entries: &HashMap<IndexKey, IndexEntry<I, D>>,
         key: &IndexKey,
         equality_columns: &[ColumnName],
         range_columns: &[ColumnName],
         routing: bool,
-    ) -> BestIndexState {
-        let Some(requested_entry) = self.vs_entries.get(key) else {
+    ) -> BestIndexState<I, D> {
+        let Some(requested_entry) = entries.get(key) else {
             return BestIndexState::NotFound;
         };
         let candidates: &[IndexKey] = if routing {
-            self.vs_routing
-                .get(&requested_entry.data.routing_group)
+            self.routing
+                .get(&requested_entry.routing_group)
                 .expect("routing_map must contain group for every index in indexes")
         } else {
             std::slice::from_ref(key)
@@ -473,12 +503,12 @@ impl Indexes {
 
         let routed_key = candidates
             .iter()
-            .filter_map(|key| self.vs_entries.get(key).map(|entry| (key, entry)))
+            .filter_map(|key| entries.get(key).map(|entry| (key, entry)))
             .filter(|(_, entry)| entry.status == IndexStatus::Serving)
             .filter_map(|(key, entry)| {
                 entry
                     .score_index(equality_columns, range_columns)
-                    .map(|score| (key, score, &entry.data.version))
+                    .map(|score| (key, score, &entry.version))
             })
             .max_by(|(_, score_a, version_a), (_, score_b, version_b)| {
                 score_a.cmp(score_b).then_with(|| version_a.cmp(version_b))
@@ -487,26 +517,22 @@ impl Indexes {
 
         match routed_key {
             Some((routed_key, needs_filtering)) => {
-                let routed_entry = self
-                    .vs_entries
-                    .get(routed_key)
-                    .expect("routed key must exist");
+                let routed_entry = entries.get(routed_key).expect("routed key must exist");
                 if routed_key != key {
                     debug!("routing index request from {key} to {routed_key}");
                 }
-                BestIndexState::Serving {
+                BestIndexState::Serving(BestIndex {
                     key: routed_key.clone(),
                     index: routed_entry.index.clone(),
                     primary_key_columns: routed_entry.primary_key_columns.clone(),
-                    filtering_columns: routed_entry.data.filtering_columns.clone(),
-                    table_columns: Arc::clone(&routed_entry.data.table_columns),
+                    data: routed_entry.data.clone(),
                     needs_filtering: needs_filtering.clone(),
-                }
+                })
             }
             None => {
                 let has_serving = candidates
                     .iter()
-                    .filter_map(|key| self.vs_entries.get(key))
+                    .filter_map(|key| entries.get(key))
                     .any(|entry| entry.status == IndexStatus::Serving);
                 if has_serving {
                     BestIndexState::NoMatchingIndex
@@ -515,5 +541,53 @@ impl Indexes {
                 }
             }
         }
+    }
+
+    pub(crate) fn best_index(
+        &self,
+        key: &IndexKey,
+        equality_columns: &[ColumnName],
+        range_columns: &[ColumnName],
+        routing: bool,
+    ) -> BestIndexState<VsIndexSearch, VsIndexData> {
+        self.best_index_in(
+            &self.vs_entries,
+            key,
+            equality_columns,
+            range_columns,
+            routing,
+        )
+    }
+
+    pub(crate) fn best_fts_index(
+        &self,
+        key: &IndexKey,
+        equality_columns: &[ColumnName],
+        range_columns: &[ColumnName],
+        routing: bool,
+    ) -> BestIndexState<FtsIndex, FtsIndexData> {
+        self.best_index_in(
+            &self.fts_entries,
+            key,
+            equality_columns,
+            range_columns,
+            routing,
+        )
+    }
+
+    pub(crate) fn best_pattern_index(
+        &self,
+        key: &IndexKey,
+        equality_columns: &[ColumnName],
+        range_columns: &[ColumnName],
+        routing: bool,
+    ) -> BestIndexState<PatternIndex, PatternIndexData> {
+        self.best_index_in(
+            &self.pattern_entries,
+            key,
+            equality_columns,
+            range_columns,
+            routing,
+        )
     }
 }

@@ -685,19 +685,17 @@ fn restriction_columns(
     let mut range = Vec::new();
     for r in &filter.restrictions {
         match r {
-            httpapi::PostIndexAnnRestriction::Eq { lhs, .. }
-            | httpapi::PostIndexAnnRestriction::In { lhs, .. } => {
-                equality.push(lhs.as_ref().into())
-            }
-            httpapi::PostIndexAnnRestriction::Lt { lhs, .. }
+            // Only a single-column `==` selects the partition of a local index,
+            // so any other restriction counts as a range.
+            httpapi::PostIndexAnnRestriction::Eq { lhs, .. } => equality.push(lhs.as_ref().into()),
+            httpapi::PostIndexAnnRestriction::In { lhs, .. }
+            | httpapi::PostIndexAnnRestriction::Lt { lhs, .. }
             | httpapi::PostIndexAnnRestriction::Lte { lhs, .. }
             | httpapi::PostIndexAnnRestriction::Gt { lhs, .. }
             | httpapi::PostIndexAnnRestriction::Gte { lhs, .. } => range.push(lhs.as_ref().into()),
             httpapi::PostIndexAnnRestriction::EqTuple { lhs, .. }
-            | httpapi::PostIndexAnnRestriction::InTuple { lhs, .. } => {
-                equality.extend(lhs.iter().map(|name| name.as_ref().into()))
-            }
-            httpapi::PostIndexAnnRestriction::LtTuple { lhs, .. }
+            | httpapi::PostIndexAnnRestriction::InTuple { lhs, .. }
+            | httpapi::PostIndexAnnRestriction::LtTuple { lhs, .. }
             | httpapi::PostIndexAnnRestriction::LteTuple { lhs, .. }
             | httpapi::PostIndexAnnRestriction::GtTuple { lhs, .. }
             | httpapi::PostIndexAnnRestriction::GteTuple { lhs, .. } => {
@@ -807,80 +805,26 @@ async fn post_index_ann(
             &range_cols,
             request.routing,
         );
-        let (routed_key, index, primary_key_columns, filtering_columns, table_columns) =
-            match best_index_state {
-            indexes::BestIndexState::Serving {
-                key: routed_key,
-                index,
-                needs_filtering,
-                primary_key_columns,
-                filtering_columns,
-                table_columns,
-            } => {
-                if matches!(needs_filtering, indexes::NeedsFiltering::Yes(_)) && !allow_filtering {
-                    timer.observe_duration();
-
-                    let msg = format!(
-                        "Index {keyspace}.{index_name} requires ALLOW FILTERING for this query"
-                    );
-                    debug!("post_index_ann: {msg}");
-                    return (StatusCode::BAD_REQUEST, msg).into_response();
-                }
-                (
-                    routed_key,
-                    index,
-                    primary_key_columns,
-                    filtering_columns,
-                    table_columns,
-                )
-            }
-            indexes::BestIndexState::NoMatchingIndex => {
+        let indexes::BestIndex {
+            key: routed_key,
+            index,
+            primary_key_columns,
+            data,
+            ..
+        } = match check_best_index(
+            best_index_state,
+            allow_filtering,
+            &state,
+            &index_key,
+            "vector",
+            "post_index_ann",
+        )
+        .await
+        {
+            Ok(best_index) => best_index,
+            Err(resp) => {
                 timer.observe_duration();
-
-                let msg = format!(
-                    "The vector index {keyspace}.{index_name} and/or other vector indexes \
-                    defined on the same target don't support provided restrictions \
-                    (or lack thereof)"
-                );
-                debug!("post_index_ann: {msg}");
-                return (StatusCode::BAD_REQUEST, msg).into_response();
-            }
-            indexes::BestIndexState::NotServing(progress) => {
-                timer.observe_duration();
-
-                match progress {
-                    Progress::InProgress(percentage) => {
-                        let reason = index_not_ready_reason(
-                            &state.node_state,
-                            &keyspace,
-                            &index_name,
-                            percentage,
-                        )
-                        .await;
-                        debug!(
-                            "post_index_ann: index {keyspace}.{index_name} not ready: {reason:?}"
-                        );
-                        return (StatusCode::SERVICE_UNAVAILABLE, response::Json(reason))
-                            .into_response();
-                    }
-                    Progress::Done => {
-                        let msg = format!(
-                            "Index {keyspace}.{index_name} is not serving, \
-                            but full scan did finish."
-                        );
-                        debug!("post_index_ann: {msg}");
-                        return (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response();
-                    }
-                }
-            }
-            indexes::BestIndexState::NotFound => {
-                timer.observe_duration();
-
-                return missing_index_response(
-                    &state.indexes.read().unwrap(),
-                    &index_key,
-                    "post_index_ann",
-                );
+                return resp;
             }
         };
 
@@ -908,8 +852,8 @@ async fn post_index_ann(
         let search_result = if let Some(filter) = request.filter {
             let filter = match try_from_post_index_ann_filter(
                 filter,
-                filtering_columns.as_slice(),
-                &table_columns,
+                data.filtering_columns.as_slice(),
+                &data.table_columns,
             ) {
                 Ok(filter) => filter,
                 Err(err) => {
@@ -1046,6 +990,58 @@ async fn check_index_serving<T>(
     }
 }
 
+/// Unwraps the index a query was routed to, or answers why none serves it.
+#[allow(clippy::result_large_err)]
+async fn check_best_index<I, D>(
+    best_index_state: indexes::BestIndexState<I, D>,
+    allow_filtering: bool,
+    state: &RoutesInnerState,
+    index_key: &IndexKey,
+    index_kind: &str,
+    route_name: &str,
+) -> Result<indexes::BestIndex<I, D>, Response> {
+    let (keyspace, index_name) = (index_key.keyspace(), index_key.index());
+    let serving_or_progress = match best_index_state {
+        indexes::BestIndexState::Serving(best_index) => {
+            if matches!(best_index.needs_filtering, indexes::NeedsFiltering::Yes(_))
+                && !allow_filtering
+            {
+                let msg = format!(
+                    "Index {keyspace}.{index_name} requires ALLOW FILTERING for this query"
+                );
+                debug!("{route_name}: {msg}");
+                return Err((StatusCode::BAD_REQUEST, msg).into_response());
+            }
+            Ok(best_index)
+        }
+        indexes::BestIndexState::NotServing(progress) => Err(progress),
+        indexes::BestIndexState::NoMatchingIndex => {
+            let msg = format!(
+                "The {index_kind} index {keyspace}.{index_name} and/or other {index_kind} indexes \
+                defined on the same target don't support provided restrictions \
+                (or lack thereof)"
+            );
+            debug!("{route_name}: {msg}");
+            return Err((StatusCode::BAD_REQUEST, msg).into_response());
+        }
+        indexes::BestIndexState::NotFound => {
+            return Err(missing_index_response(
+                &state.indexes.read().unwrap(),
+                index_key,
+                route_name,
+            ));
+        }
+    };
+    check_index_serving(
+        serving_or_progress,
+        &state.node_state,
+        &keyspace,
+        &index_name,
+        route_name,
+    )
+    .await
+}
+
 #[utoipa::path(
     post,
     path = "/api/v1/indexes/{keyspace}/{index}/bm25",
@@ -1053,6 +1049,9 @@ async fn check_index_serving<T>(
     description = "Performs a full-text search query against the specified index. \
 Returns primary keys of the documents most relevant to the provided text query, ranked by BM25 score. \
 The maximum number of results is controlled by the optional 'limit' parameter in the payload. \
+By default the query is answered by the newest full-text index on the same column that can serve it: \
+a global index for a query without restrictions, a local index for a query that restricts exactly \
+its partition key columns with '=='. \
 If TLS is enabled on the server, clients must connect using a HTTPS protocol.",
     params(
         ("keyspace" = httpapi::KeyspaceName, Path, description = "The name of the ScyllaDB keyspace containing the index."),
@@ -1067,7 +1066,7 @@ If TLS is enabled on the server, clients must connect using a HTTPS protocol.",
         ),
         (
             status = 400,
-            description = "Bad request. Possible causes: malformed input, unparsable query, or missing required fields.",
+            description = "Bad request. Possible causes: malformed input, unparsable query, missing required fields, or restrictions that no full-text index on the column can serve.",
             content_type = "application/json",
             body = ErrorMessage
         ),
@@ -1121,30 +1120,30 @@ async fn post_index_bm25(
 
     let index_key = IndexKey::new(&keyspace, &index_name);
 
-    let serving_or_progress = {
-        let indexes = state.indexes.read().unwrap();
-        let Some(entry) = indexes.get_fts(&index_key) else {
-            timer.observe_duration();
-
-            return missing_index_response(&indexes, &index_key, "post_index_bm25");
-        };
-        if entry.status() == crate::node_state::IndexStatus::Serving {
-            Ok((entry.index().clone(), entry.primary_key_columns().clone()))
-        } else {
-            Err(entry.progress())
-        }
-    };
-
-    let (fts_sender, primary_key_columns) = match check_index_serving(
-        serving_or_progress,
-        &state.node_state,
-        &keyspace,
-        &index_name,
+    let (equality_cols, range_cols) = restriction_columns(&request.filter);
+    let allow_filtering = request.filter.as_ref().is_some_and(|f| f.allow_filtering);
+    let best_index_state = state.indexes.read().unwrap().best_fts_index(
+        &index_key,
+        &equality_cols,
+        &range_cols,
+        request.routing,
+    );
+    let indexes::BestIndex {
+        key: routed_key,
+        index: fts_sender,
+        primary_key_columns,
+        ..
+    } = match check_best_index(
+        best_index_state,
+        allow_filtering,
+        &state,
+        &index_key,
+        "full-text",
         "post_index_bm25",
     )
     .await
     {
-        Ok(serving) => serving,
+        Ok(best_index) => best_index,
         Err(resp) => {
             timer.observe_duration();
             return resp;
@@ -1152,7 +1151,7 @@ async fn post_index_bm25(
     };
 
     let search_result = fts_sender
-        .search(index_key, request.query, request.limit.into())
+        .search(routed_key, request.query, request.limit.into())
         .await;
 
     timer.observe_duration();
@@ -1370,6 +1369,9 @@ The pattern rules are the same as the LIKE operator in ScyllaDB: '%' and '_' are
 '\\' is the escape character, and matching is case-sensitive unless the index was created \
 with 'case_sensitive' set to false. \
 The maximum number of results is controlled by the optional 'limit' parameter in the payload. \
+By default the query is answered by the newest pattern index on the same column that can serve it: \
+a global index for a query without restrictions, a local index for a query that restricts exactly \
+its partition key columns with '=='. \
 If TLS is enabled on the server, clients must connect using a HTTPS protocol.",
     params(
         ("keyspace" = httpapi::KeyspaceName, Path, description = "The name of the ScyllaDB keyspace containing the index."),
@@ -1384,7 +1386,7 @@ If TLS is enabled on the server, clients must connect using a HTTPS protocol.",
         ),
         (
             status = 400,
-            description = "Bad request. Possible causes: malformed input, or missing required fields.",
+            description = "Bad request. Possible causes: malformed input, missing required fields, or restrictions that no pattern index on the column can serve.",
             content_type = "application/json",
             body = ErrorMessage
         ),
@@ -1438,30 +1440,30 @@ async fn post_index_like(
 
     let index_key = IndexKey::new(&keyspace, &index_name);
 
-    let serving_or_progress = {
-        let indexes = state.indexes.read().unwrap();
-        let Some(entry) = indexes.get_pattern(&index_key) else {
-            timer.observe_duration();
-
-            return missing_index_response(&indexes, &index_key, "post_index_like");
-        };
-        if entry.status() == crate::node_state::IndexStatus::Serving {
-            Ok((entry.index().clone(), entry.primary_key_columns().clone()))
-        } else {
-            Err(entry.progress())
-        }
-    };
-
-    let (pattern_sender, primary_key_columns) = match check_index_serving(
-        serving_or_progress,
-        &state.node_state,
-        &keyspace,
-        &index_name,
+    let (equality_cols, range_cols) = restriction_columns(&request.filter);
+    let allow_filtering = request.filter.as_ref().is_some_and(|f| f.allow_filtering);
+    let best_index_state = state.indexes.read().unwrap().best_pattern_index(
+        &index_key,
+        &equality_cols,
+        &range_cols,
+        request.routing,
+    );
+    let indexes::BestIndex {
+        key: routed_key,
+        index: pattern_sender,
+        primary_key_columns,
+        ..
+    } = match check_best_index(
+        best_index_state,
+        allow_filtering,
+        &state,
+        &index_key,
+        "pattern",
         "post_index_like",
     )
     .await
     {
-        Ok(sender) => sender,
+        Ok(best_index) => best_index,
         Err(resp) => {
             timer.observe_duration();
             return resp;
@@ -1469,7 +1471,7 @@ async fn post_index_like(
     };
 
     let search_result = pattern_sender
-        .like(index_key, request.pattern, request.limit.into())
+        .like(routed_key, request.pattern, request.limit.into())
         .await;
 
     timer.observe_duration();

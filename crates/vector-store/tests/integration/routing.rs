@@ -5,6 +5,7 @@
 
 use crate::common;
 use crate::common::add_table;
+use crate::common::make_index_with_kind;
 use crate::common::make_vs_index;
 use crate::common::ordered_timeuuid;
 use crate::common::setup;
@@ -27,7 +28,10 @@ use std::time::Duration;
 use vector_store::DbIndexPartitioning;
 use vector_store::DbRow;
 use vector_store::DbValue;
+use vector_store::IndexKind;
 use vector_store::IndexMetadata;
+use vector_store::IndexOptionsFts;
+use vector_store::IndexOptionsPattern;
 use vector_store::NonemptyArc;
 
 const ANN_LIMIT: usize = 5;
@@ -120,7 +124,7 @@ async fn post_ann_without_routing_field(
 async fn post_ann_with_filter(
     client: &HttpClient,
     index: &IndexMetadata,
-    filter: PostIndexAnnFilter,
+    filter: impl Into<Option<PostIndexAnnFilter>>,
 ) -> reqwest::Response {
     let keyspace_name = index.keyspace_name.as_ref().into();
     let index_name = index.index_name.as_ref().into();
@@ -129,10 +133,20 @@ async fn post_ann_with_filter(
             &keyspace_name,
             &index_name,
             vec![0.0_f32, 0.0, 0.0].into(),
-            Some(filter),
+            filter.into(),
             NonZeroUsize::new(ANN_LIMIT).unwrap().into(),
         )
         .await
+}
+
+fn filter(
+    restrictions: Vec<PostIndexAnnRestriction>,
+    allow_filtering: bool,
+) -> Option<PostIndexAnnFilter> {
+    Some(PostIndexAnnFilter {
+        restrictions,
+        allow_filtering,
+    })
 }
 
 async fn assert_ann_served_by(
@@ -798,10 +812,15 @@ async fn ann_routes_to_local_index_when_pk_restrictions_match() {
 }
 
 #[rstest]
+#[case::no_restrictions(None)]
+#[case::in_on_partition_key(filter(vec![PostIndexAnnRestriction::In { lhs: "pk".into(), rhs: vec![1.into()] }], true))]
+#[case::tuple_on_partition_key(filter(vec![PostIndexAnnRestriction::EqTuple { lhs: vec!["pk".into()], rhs: vec![1.into()] }], true))]
 #[timeout(Duration::from_secs(10))]
 #[tokio::test]
 #[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
-async fn ann_routes_to_global_index_without_pk_restrictions() {
+async fn ann_routes_to_global_index_without_eq_on_partition_key(
+    #[case] filter: Option<PostIndexAnnFilter>,
+) {
     crate::enable_tracing();
     let (client, db, _keep) = setup().await;
 
@@ -848,7 +867,290 @@ async fn ann_routes_to_global_index_without_pk_restrictions() {
     .unwrap();
     wait_for_serving(&client, &global_index).await;
 
-    let response =
-        assert_ann_served_by(&client, &global_index, post_ann(&client, &local_index)).await;
+    let response = assert_ann_served_by(
+        &client,
+        &global_index,
+        post_ann_with_filter(&client, &local_index, filter),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+const TEXT_LIMIT: usize = 5;
+
+/// A kind of text index, together with the query it answers.
+#[derive(Clone, Copy, Debug)]
+enum TextSearch {
+    Bm25,
+    Like,
+}
+
+impl TextSearch {
+    fn kind(self) -> IndexKind {
+        match self {
+            Self::Bm25 => IndexKind::Fts(IndexOptionsFts::default()),
+            Self::Like => IndexKind::Pattern(IndexOptionsPattern::default()),
+        }
+    }
+
+    /// Sends the query naming `index`. A `routing` of `None` is left out of the body,
+    /// as ScyllaDB does.
+    async fn post(
+        self,
+        client: &HttpClient,
+        index: &TextIndex,
+        filter: Option<PostIndexAnnFilter>,
+        routing: Option<bool>,
+    ) -> reqwest::Response {
+        let keyspace = index.metadata.keyspace_name.as_ref().into();
+        let name = index.metadata.index_name.as_ref().into();
+        let mut body = match self {
+            Self::Bm25 => serde_json::json!({"query": "hello", "limit": TEXT_LIMIT}),
+            Self::Like => serde_json::json!({"pattern": "hello%", "limit": TEXT_LIMIT}),
+        };
+        if let Some(filter) = filter {
+            body["filter"] = serde_json::to_value(filter).unwrap();
+        }
+        if let Some(routing) = routing {
+            body["routing"] = routing.into();
+        }
+        match self {
+            Self::Bm25 => client.post_bm25_data(&keyspace, &name, &body).await,
+            Self::Like => client.post_like_data(&keyspace, &name, &body).await,
+        }
+    }
+}
+
+/// A text index and the partition key of the only document it holds. Every index
+/// holds a document of its own, so a response tells which index answered.
+struct TextIndex {
+    metadata: IndexMetadata,
+    document_pk: i32,
+}
+
+async fn add_text_index(
+    client: &HttpClient,
+    db: &db_basic::DbBasic,
+    name: &str,
+    partitioning: DbIndexPartitioning,
+    version: u32,
+    kind: IndexKind,
+) -> TextIndex {
+    let document_pk = version as i32;
+    let metadata = make_index_with_kind(
+        name,
+        &["pk", "ck"],
+        1,
+        "content",
+        partitioning,
+        &[],
+        ordered_timeuuid(version),
+        kind,
+    );
+    db.add_index(Index::new(metadata.clone()).with_range_scan(
+        Token::new(TOKEN_MIN),
+        db_basic::range_scan_fn_documents([(
+            [CqlValue::Int(document_pk), CqlValue::Int(1)],
+            Some("hello world".to_string()),
+            10,
+        )]),
+    ))
+    .unwrap();
+    wait_for_serving(client, &metadata).await;
+    TextIndex {
+        metadata,
+        document_pk,
+    }
+}
+
+/// Sets up a table with two indexes on its text column, the second one newer.
+async fn setup_text_indexes(
+    first: (&str, DbIndexPartitioning, IndexKind),
+    second: (&str, DbIndexPartitioning, IndexKind),
+) -> (HttpClient, impl Sized, TextIndex, TextIndex) {
+    let (client, db, keep) = setup().await;
+    add_table(
+        &db,
+        ["pk".into(), "ck".into()],
+        1,
+        [
+            ("pk".into(), NativeType::Int),
+            ("ck".into(), NativeType::Int),
+            ("content".into(), NativeType::Text),
+        ],
+        [],
+    );
+    let first = add_text_index(&client, &db, first.0, first.1, 1, first.2).await;
+    let second = add_text_index(&client, &db, second.0, second.1, 2, second.2).await;
+    (client, (db, keep), first, second)
+}
+
+async fn setup_oldest_and_replacement_text(
+    search: TextSearch,
+) -> (HttpClient, impl Sized, TextIndex, TextIndex) {
+    setup_text_indexes(
+        ("oldest", DbIndexPartitioning::Global, search.kind()),
+        ("replacement", DbIndexPartitioning::Global, search.kind()),
+    )
+    .await
+}
+
+/// The global index is the newer one.
+async fn setup_local_and_global_text(
+    search: TextSearch,
+) -> (HttpClient, impl Sized, TextIndex, TextIndex) {
+    let local = DbIndexPartitioning::Local(NonemptyArc::new(["pk"]).unwrap());
+    setup_text_indexes(
+        ("local", local, search.kind()),
+        ("global", DbIndexPartitioning::Global, search.kind()),
+    )
+    .await
+}
+
+async fn assert_answered_by(response: reqwest::Response, expected: &TextIndex) {
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(
+        body["primary_keys"]["pk"],
+        serde_json::json!([expected.document_pk]),
+        "expected the request to be answered by {}",
+        expected.metadata.index_name,
+    );
+}
+
+fn eq(column: &str, value: i32) -> PostIndexAnnRestriction {
+    PostIndexAnnRestriction::Eq {
+        lhs: column.into(),
+        rhs: value.into(),
+    }
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+async fn text_query_routes_to_newest_serving_index(
+    #[values(TextSearch::Bm25, TextSearch::Like)] search: TextSearch,
+) {
+    crate::enable_tracing();
+    let (client, _keep, oldest, replacement) = setup_oldest_and_replacement_text(search).await;
+
+    let response = search.post(&client, &oldest, None, None).await;
+    assert_answered_by(response, &replacement).await;
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+async fn text_query_with_routing_disabled_is_not_rerouted(
+    #[values(TextSearch::Bm25, TextSearch::Like)] search: TextSearch,
+) {
+    crate::enable_tracing();
+    let (client, _keep, oldest, _replacement) = setup_oldest_and_replacement_text(search).await;
+
+    let response = search.post(&client, &oldest, None, Some(false)).await;
+    assert_answered_by(response, &oldest).await;
+}
+
+#[rstest]
+#[case::bm25(TextSearch::Bm25, IndexKind::Pattern(IndexOptionsPattern::default()))]
+#[case::like(TextSearch::Like, IndexKind::Fts(IndexOptionsFts::default()))]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+async fn text_query_is_not_routed_to_newer_index_of_other_kind_on_same_column(
+    #[case] search: TextSearch,
+    #[case] other: IndexKind,
+) {
+    crate::enable_tracing();
+    let (client, _keep, requested, _other) = setup_text_indexes(
+        ("requested", DbIndexPartitioning::Global, search.kind()),
+        ("other", DbIndexPartitioning::Global, other),
+    )
+    .await;
+
+    let response = search.post(&client, &requested, None, None).await;
+    assert_answered_by(response, &requested).await;
+}
+
+/// ScyllaDB sends a filter without restrictions for a query that only allows filtering.
+#[rstest]
+#[case::no_filter(None)]
+#[case::empty_filter(filter(vec![], true))]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+async fn text_query_without_restrictions_routes_to_global_index(
+    #[values(TextSearch::Bm25, TextSearch::Like)] search: TextSearch,
+    #[case] filter: Option<PostIndexAnnFilter>,
+) {
+    crate::enable_tracing();
+    let (client, _keep, local, global) = setup_local_and_global_text(search).await;
+
+    let response = search.post(&client, &local, filter, None).await;
+    assert_answered_by(response, &global).await;
+}
+
+/// A local text index cannot be searched yet, so the error tells
+/// which index the query was routed to.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+async fn text_query_with_partition_key_routes_to_local_index(
+    #[values(TextSearch::Bm25, TextSearch::Like)] search: TextSearch,
+) {
+    crate::enable_tracing();
+    let (client, _keep, local, global) = setup_local_and_global_text(search).await;
+
+    let response = search
+        .post(&client, &global, filter(vec![eq("pk", 1)], false), None)
+        .await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let message = response.text().await.unwrap();
+    assert!(
+        message.contains(local.metadata.index_name.as_ref()),
+        "expected the request to be routed to the local index: {message}"
+    );
+}
+
+#[rstest]
+#[case::range_on_partition_key(vec![PostIndexAnnRestriction::Gt { lhs: "pk".into(), rhs: 0.into() }], false)]
+#[case::in_on_partition_key(vec![PostIndexAnnRestriction::In { lhs: "pk".into(), rhs: vec![1.into()] }], false)]
+#[case::tuple_on_partition_key(vec![PostIndexAnnRestriction::EqTuple { lhs: vec!["pk".into()], rhs: vec![1.into()] }], false)]
+#[case::other_column_only(vec![eq("ck", 1)], false)]
+#[case::partition_key_and_other_column(vec![eq("pk", 1), eq("ck", 1)], false)]
+#[case::allow_filtering(vec![eq("pk", 1), eq("ck", 1)], true)]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+async fn text_query_with_restrictions_no_index_serves_is_rejected(
+    #[values(TextSearch::Bm25, TextSearch::Like)] search: TextSearch,
+    #[case] restrictions: Vec<PostIndexAnnRestriction>,
+    #[case] allow_filtering: bool,
+) {
+    crate::enable_tracing();
+    let (client, _keep, _local, global) = setup_local_and_global_text(search).await;
+
+    let filter = filter(restrictions, allow_filtering);
+    let response = search.post(&client, &global, filter, None).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+async fn text_query_with_routing_disabled_is_rejected_by_index_not_serving_restrictions(
+    #[values(TextSearch::Bm25, TextSearch::Like)] search: TextSearch,
+) {
+    crate::enable_tracing();
+    let (client, _keep, local, global) = setup_local_and_global_text(search).await;
+
+    let response = search
+        .post(
+            &client,
+            &global,
+            filter(vec![eq("pk", 1)], false),
+            Some(false),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = search.post(&client, &local, None, Some(false)).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
