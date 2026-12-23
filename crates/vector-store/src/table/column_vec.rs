@@ -40,7 +40,9 @@ impl<I: Idx, T> ColumnVec<I, Timestamped<T>> {
         let it = self
             .get_mut(idx)
             .ok_or_else(|| anyhow!("Index out of ColumnVec bounds"))?;
-        if value.timestamp() > it.timestamp() {
+        // At a tie ScyllaDB lets a removed value win over a written one.
+        let wins_tie = value.timestamp() == it.timestamp() && value.is_tombstone() && it.is_valid();
+        if value.timestamp() > it.timestamp() || wins_tie {
             *it = value;
         }
         Ok(())

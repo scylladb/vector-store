@@ -905,8 +905,10 @@ fn update_index(
 
     let cur_epoch = values_timestamps.epoch();
     let mut compare_timestamps = compare_timestamps(&values_timestamps, timestamps.as_slice())?;
-    if !compare_timestamps.is_newer_timestamp
-        && (!compare_timestamps.is_same_timestamp || !processing_partition.is_changing_partitions())
+    // At a tie ScyllaDB lets a delete win over a write.
+    let wins_tie = processing_partition.is_changing_partitions()
+        || (compare_timestamps.is_new_tombstone && !compare_timestamps.is_cur_tombstone);
+    if !compare_timestamps.is_newer_timestamp && !(compare_timestamps.is_same_timestamp && wins_tie)
     {
         return Ok(operations);
     }
@@ -2124,6 +2126,144 @@ mod tests {
                 .unwrap();
             assert_eq!(operations.len(), 0);
         }
+    }
+
+    fn table_with_a_row_written_at(timestamp: Timestamp) -> (Table, IndexKey, PrimaryKey) {
+        let index_key = IndexKey::new(&"ks".into(), &"idx".into());
+        let mut table = Table::new(
+            index_key.clone(),
+            NonemptyArc::new([ColumnName::from("p")]).unwrap(),
+            NonZeroUsize::new(1).unwrap(),
+            None,
+            NonemptyArc::new(["embedding"]).unwrap(),
+            Arc::new([]),
+            Arc::new([("p".into(), NativeType::Int)].into_iter().collect()),
+        )
+        .unwrap();
+        let pk = PrimaryKey::from([CqlValue::Int(1)]);
+        let operations = table
+            .upsert(&index_key, pk.clone(), vector_written_at(timestamp))
+            .unwrap();
+        assert!(
+            matches!(operations.last(), Some(Operation::AddVector { .. })),
+            "{operations:?}"
+        );
+        (table, index_key, pk)
+    }
+
+    fn vector_written_at(timestamp: Timestamp) -> NonemptyBox<Timestamped<DbIndexedValue>> {
+        NonemptyBox::new([Timestamped::new(
+            timestamp,
+            Some(DbIndexedValue::Vector(vec![1.0].into())),
+        )])
+        .unwrap()
+    }
+
+    #[test]
+    fn delete_at_the_write_timestamp_removes_the_row() {
+        let timestamp = Timestamp::from_millis(10);
+        let (mut table, index_key, pk) = table_with_a_row_written_at(timestamp);
+
+        // In ScyllaDB a delete wins over a write with the same timestamp.
+        let operations = table.delete(&index_key, pk.clone(), timestamp).unwrap();
+        assert!(
+            matches!(operations.first(), Some(Operation::RemoveValue { .. })),
+            "the delete was ignored: {operations:?}"
+        );
+
+        // The write doesn't come back, whichever of the two arrives again.
+        let operations = table
+            .upsert(&index_key, pk.clone(), vector_written_at(timestamp))
+            .unwrap();
+        assert!(operations.is_empty(), "{operations:?}");
+        let operations = table.delete(&index_key, pk, timestamp).unwrap();
+        assert!(operations.is_empty(), "{operations:?}");
+    }
+
+    #[test]
+    fn null_value_at_the_write_timestamp_removes_the_row() {
+        let timestamp = Timestamp::from_millis(10);
+        let (mut table, index_key, pk) = table_with_a_row_written_at(timestamp);
+
+        let null = NonemptyBox::new([Timestamped::new(timestamp, None)]).unwrap();
+        let operations = table.upsert(&index_key, pk, null).unwrap();
+        assert!(
+            matches!(operations.first(), Some(Operation::RemoveValue { .. })),
+            "the null value was ignored: {operations:?}"
+        );
+    }
+
+    #[test]
+    fn delete_at_the_write_timestamp_removes_filtering_values() {
+        let index_key = IndexKey::new(&"ks".into(), &"idx".into());
+        let mut table = Table::new(
+            index_key.clone(),
+            NonemptyArc::new([ColumnName::from("p")]).unwrap(),
+            NonZeroUsize::new(1).unwrap(),
+            None,
+            NonemptyArc::new(["embedding"]).unwrap(),
+            Arc::new(["f".into()]),
+            Arc::new(
+                [("p".into(), NativeType::Int), ("f".into(), NativeType::Int)]
+                    .into_iter()
+                    .collect(),
+            ),
+        )
+        .unwrap();
+        let pk = PrimaryKey::from([CqlValue::Int(1)]);
+        let row = |vector_timestamp, filtering: Timestamped<DbIndexedValue>| {
+            NonemptyBox::new([
+                Timestamped::new(
+                    vector_timestamp,
+                    Some(DbIndexedValue::Vector(vec![1.0].into())),
+                ),
+                filtering,
+            ])
+            .unwrap()
+        };
+        let timestamp = Timestamp::from_millis(10);
+        let filtering_value =
+            Timestamped::new(timestamp, Some(DbIndexedValue::Filtering(CqlValue::Int(1))));
+
+        table
+            .upsert(&index_key, pk.clone(), row(timestamp, filtering_value))
+            .unwrap();
+        table.delete(&index_key, pk.clone(), timestamp).unwrap();
+
+        // The row is written again without the filtering value and read by the full scan, where
+        // a null value has no timestamp.
+        let operations = table
+            .upsert(
+                &index_key,
+                pk,
+                row(
+                    Timestamp::from_millis(20),
+                    Timestamped::new(Timestamp::MIN, None),
+                ),
+            )
+            .unwrap();
+        let Some(Operation::AddVector {
+            primary_id,
+            partition_id,
+            ..
+        }) = operations.last()
+        else {
+            panic!("the row was not added again: {operations:?}");
+        };
+        assert_eq!(
+            table.column_value_for(*partition_id, *primary_id, &"f".into()),
+            None
+        );
+    }
+
+    #[test]
+    fn delete_older_than_the_write_is_ignored() {
+        let (mut table, index_key, pk) = table_with_a_row_written_at(Timestamp::from_millis(10));
+
+        let operations = table
+            .delete(&index_key, pk, Timestamp::from_millis(9))
+            .unwrap();
+        assert!(operations.is_empty(), "{operations:?}");
     }
 
     #[test]
