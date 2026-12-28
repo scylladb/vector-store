@@ -375,7 +375,7 @@ Push only that tag, never `--tags`. For a patch on an older series, pass
    ask them to compare.
 2. **Release assets:** `gh release view X.Y.Z -R scylladb/vector-store --json assets -q '.assets[].name'`
    lists `vector-store-X.Y.Z-{amd64,arm64}.tar.gz`, `vector-store-X.Y.Z.cdx.json`,
-   `vector-store-docker-X.Y.Z-{amd64,arm64}.cdx.json` and
+   `vector-store-docker-X.Y.Z-{amd64,arm64}.cdx.json`, `SHA256SUMS` and
    `vector-store-cloud-images-X.Y.Z.json`.
 3. **Docker Hub:** `docker buildx imagetools inspect scylladb/vector-store:X.Y.Z`
    lists exactly `linux/amd64` and `linux/arm64`; for a newest-GA release,

@@ -252,7 +252,8 @@ jobs:
     environment: release    # the Docker Hub connection trusts only this environment
     permissions:
       contents: read
-      id-token: write     # to log in to Docker Hub with OIDC
+      id-token: write     # to log in to Docker Hub with OIDC and sign the provenance attestation
+      attestations: write # to store the attestation
     steps:
       # only the tags are needed, to tell whether VECTOR_VERSION is the
       # newest GA release
@@ -309,6 +310,17 @@ jobs:
           # is itself an index
           docker buildx imagetools create --tag "${IMAGE}:${VECTOR_VERSION}" "${sources[@]}"
 
+          # what the next step attests: the digest each pushed tag resolves to
+          for tag in "${VECTOR_VERSION}" "${VECTOR_VERSION}-amd64" "${VECTOR_VERSION}-arm64" ; do
+            digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMAGE}:${tag}")
+            echo "${digest#sha256:}  docker.io/${IMAGE}:${tag}"
+          done | tee image-checksums.txt
+
+      - name: Attest the provenance of the docker images
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: image-checksums.txt
+
       # `latest` follows the newest GA release, i.e. the highest X.Y.Z
       # annotated tag, so a pre-release built via workflow_dispatch or a
       # patch of an older series never moves it backwards. Moving `latest`
@@ -363,6 +375,8 @@ jobs:
     environment: release
     permissions:
       contents: write     # to attach the assets to the release
+      id-token: write     # to sign the provenance attestation
+      attestations: write # to store it
     steps:
       - name: Download the release tarball artifacts
         if: github.event_name == 'release'
@@ -380,11 +394,8 @@ jobs:
           merge-multiple: true
           path: assets
 
-      - name: Upload the tarballs and SBOMs to the release
+      - name: Check the tarballs and SBOMs and write their checksums
         if: github.event_name == 'release'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           # the Cargo SBOM comes from the amd64 leg only (see "Upload the
@@ -407,10 +418,29 @@ jobs:
               exit 1
             fi
           done
+          # checksums of the bare file names, so that `sha256sum --check` works
+          # in the directory the assets are downloaded to
+          (cd assets && sha256sum "${assets[@]#assets/}" | tee SHA256SUMS)
+
+      # Before the upload, so that no asset is published without provenance
+      - name: Attest the provenance of the tarballs and SBOMs
+        if: github.event_name == 'release'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: assets/SHA256SUMS
+
+      - name: Upload the tarballs, SBOMs and checksums to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mapfile -t names < <(cut -d ' ' -f 3 assets/SHA256SUMS)
           # the release being published is addressed by its tag rather than
           # through its upload_url; --clobber replaces assets left by an
           # earlier attempt of the same run instead of failing on them
-          gh release upload "${VECTOR_VERSION}" "${assets[@]}" --clobber
+          gh release upload "${VECTOR_VERSION}" "${names[@]/#/assets/}" assets/SHA256SUMS --clobber
 
   build-cloud-images:
     needs: [release-check-version, push-docker, upload-release-assets]
