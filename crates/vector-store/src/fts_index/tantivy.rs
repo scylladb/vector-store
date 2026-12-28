@@ -9,7 +9,10 @@ use std::sync::RwLock;
 use std::time::Duration;
 
 use anyhow::anyhow;
+use tantivy::ByteCount;
+use tantivy::SegmentReader;
 use tantivy::collector::TopDocs;
+use tantivy::fastfield::AliveBitSet;
 use tantivy::query::QueryParser;
 use tantivy::query::QueryParserError;
 use tantivy::query_grammar;
@@ -334,15 +337,45 @@ async fn highlight_documents(
     }
 }
 
+/// Size of the data of an open segment.
+fn segment_size_bytes(segment: &SegmentReader) -> tantivy::Result<u64> {
+    // `SegmentReader::space_usage` opens the files of the segment again, which fails once a merge
+    // has deleted them, so the size is summed from the data the reader already holds.
+    let fields = segment
+        .fields_metadata()?
+        .into_iter()
+        .flat_map(|field| {
+            [
+                field.term_dictionary_size,
+                field.postings_size,
+                field.positions_size,
+                field.fast_size,
+            ]
+        })
+        .flatten()
+        .sum::<ByteCount>();
+    let fieldnorms = segment
+        .fieldnorms_readers()
+        .space_usage(segment.schema())
+        .total();
+    let store = segment.get_store_reader(0)?.space_usage().total();
+    let deletes = segment
+        .alive_bitset()
+        .map(AliveBitSet::space_usage)
+        .unwrap_or_default();
+    Ok((fields + fieldnorms + store + deletes).get_bytes())
+}
+
 fn handle_stats(index: &Index) -> FtsStatsR {
     let searcher = index.reader.searcher();
     let num_docs = searcher.num_docs();
     let segment_count = searcher.segment_readers().len();
     let size_bytes = searcher
-        .space_usage()
-        .map_err(|e| anyhow!("fts: failed to compute space usage: {e}"))?
-        .total()
-        .get_bytes();
+        .segment_readers()
+        .iter()
+        .map(segment_size_bytes)
+        .sum::<tantivy::Result<u64>>()
+        .map_err(|e| anyhow!("fts: failed to compute space usage: {e}"))?;
     Ok(FtsStats {
         num_docs,
         size_bytes,
@@ -474,6 +507,8 @@ mod tests {
     use rstest::rstest;
     use scylla::value::CqlValue;
     use std::time::Duration;
+    use tantivy::Term;
+    use tantivy::doc;
 
     use super::super::actor::FtsIndexExt;
 
@@ -1517,5 +1552,83 @@ mod tests {
                 PrimaryKey::from(vec![CqlValue::BigInt(2)]),
             ]
         );
+    }
+
+    #[rstest]
+    #[timeout(Duration::from_secs(10))]
+    #[tokio::test]
+    async fn stats_succeed_when_a_merge_deleted_the_files_of_open_segments() {
+        let index = new_index(
+            Analyzer::default(),
+            Positions::default(),
+            &make_index_key(),
+            worker::new(),
+        )
+        .unwrap();
+        // One thread writes one segment per commit. 15 MB is the smallest budget Tantivy accepts.
+        let mut writer = index.index.writer_with_num_threads(1, 15_000_000).unwrap();
+        writer
+            .add_document(doc!(index.schema.get_field("text").unwrap() => "hello world"))
+            .unwrap();
+        writer.commit().unwrap();
+        // Each commit reloads the reader once. Wait for each reload, so that none is left to run
+        // during the merge.
+        while index.reader.searcher().segment_readers().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        writer
+            .add_document(doc!(index.schema.get_field("text").unwrap() => "foo bar"))
+            .unwrap();
+        writer.commit().unwrap();
+        while index.reader.searcher().segment_readers().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        // The merge deletes the files of both segments. The reader keeps serving them, because
+        // the task that starts its reload cannot run before the next await.
+        let segments = index.index.searchable_segment_ids().unwrap();
+        writer.merge(&segments).wait().unwrap();
+        let stats = handle_stats(&index).unwrap();
+
+        assert_eq!(stats.segment_count, 2);
+        assert_eq!(stats.num_docs, 2);
+        assert!(stats.size_bytes > 0);
+    }
+
+    #[rstest]
+    #[timeout(Duration::from_secs(10))]
+    #[tokio::test]
+    async fn stats_size_covers_all_the_data_of_a_segment() {
+        let index = new_index(
+            Analyzer::default(),
+            Positions::default(),
+            &make_index_key(),
+            worker::new(),
+        )
+        .unwrap();
+        let primary_id = index.schema.get_field("primary_id").unwrap();
+        let text = index.schema.get_field("text").unwrap();
+        // One thread writes one segment per commit. 15 MB is the smallest budget Tantivy accepts.
+        let mut writer = index.index.writer_with_num_threads(1, 15_000_000).unwrap();
+        writer
+            .add_document(doc!(primary_id => 1u64, text => "hello world"))
+            .unwrap();
+        writer
+            .add_document(doc!(primary_id => 2u64, text => "foo bar"))
+            .unwrap();
+        writer.commit().unwrap();
+        // The deleted document adds a bitset of the alive ones to the segment.
+        writer.delete_term(Term::from_field_u64(primary_id, 1));
+        writer.commit().unwrap();
+        while index.reader.searcher().num_docs() != 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        let stats = handle_stats(&index).unwrap();
+
+        // No merge runs, so Tantivy can open the files of the segment to measure them.
+        let space_usage = index.reader.searcher().space_usage().unwrap();
+        assert!(space_usage.segments()[0].deletes() > 0);
+        assert_eq!(space_usage.total(), stats.size_bytes);
     }
 }
