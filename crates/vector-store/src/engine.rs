@@ -262,7 +262,7 @@ async fn add_index(
         return;
     }
 
-    info!("creating the index {key}");
+    info!("creating the index {key}: {:?}", metadata.kind);
 
     let (db_index, embeddings_stream) = match db.get_db_index(metadata.clone()).await {
         Ok((db_index, embeddings_stream)) => (db_index, embeddings_stream),
