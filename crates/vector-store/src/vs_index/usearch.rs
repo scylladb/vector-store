@@ -498,6 +498,9 @@ impl UsearchIndex for RwLock<Simulator> {
 // The value was taken for initial benchmarks (size similar to benchmark size)
 const RESERVE_INCREMENT_GLOBAL: usize = 1000000;
 const RESERVE_INCREMENT_LOCAL: usize = 1000;
+// A reserve takes as long as the partition is large, so a large partition grows by
+// this part of its capacity: about 6 reserves per doubling.
+const RESERVE_GROWTH_DIVISOR: usize = 8;
 
 struct MetricConfig {
     quantization: Quantization,
@@ -738,7 +741,10 @@ where
         let free_space = capacity.saturating_sub(size);
 
         if free_space < self.free_threshold {
-            Some(capacity + self.capacity_increment)
+            let increment = self
+                .capacity_increment
+                .max(capacity / RESERVE_GROWTH_DIVISOR);
+            Some(capacity + increment)
         } else {
             None
         }
@@ -2065,5 +2071,17 @@ mod tests {
             requested > 150,
             "requested {requested} has to cover the 150 vectors already there"
         );
+    }
+
+    /// Every reserve stops the searches of its index. With only the fixed step, this
+    /// local partition would ask for 1000 more and reserve again soon.
+    #[tokio::test]
+    async fn large_partition_asks_for_an_eighth_more_capacity() {
+        let partition = partition_with_capacity(80_000_000);
+        partition.size.store(80_000_000, Ordering::Relaxed);
+
+        let requested = partition.needs_more_capacity();
+
+        assert_eq!(requested, Some(90_000_000));
     }
 }
