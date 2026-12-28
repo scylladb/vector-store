@@ -1,0 +1,60 @@
+# Syncs Jira with the pull request events recorded by pr-event-record.yml.
+#
+# It runs from the default branch, so a PR cannot change it, and holds the Jira
+# secret that the recorder must not see. read-pr-event.yaml takes only the PR
+# number, action, label and reviewer from the recorded artifact, and drops the
+# event unless the PR is the one the recorder ran for. The rest of the PR is
+# read from the GitHub API. See
+# https://github.com/scylladb/github-automation/blob/main/.github/README.md
+#
+# Both reusable workflows are pinned to a commit, which also pins the script
+# they run. Move the two pins together.
+name: Sync Jira from PR events
+
+on:
+  workflow_run:
+    workflows: [PR event]
+    types: [completed]
+  # Replays an event that was not recorded: GitHub starts no pull_request
+  # workflow for a PR with merge conflicts or a [skip ci] commit message.
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'Number of the PR'
+        required: true
+      action:
+        description: 'The event to replay'
+        required: true
+        type: choice
+        options: [opened, edited, ready_for_review, review_requested, labeled, unlabeled, closed]
+      label:
+        description: 'For labeled and unlabeled: the label'
+        default: ''
+      requested_reviewer:
+        description: 'For review_requested: the reviewer'
+        default: ''
+
+permissions: {}
+
+jobs:
+  event:
+    uses: scylladb/github-automation/.github/workflows/read-pr-event.yaml@2410a588eb604bcec7d8cb69e7f9adf23550ddff
+    permissions:
+      actions: read
+      pull-requests: read
+
+  jira-sync:
+    needs: event
+    if: needs.event.outputs.pr_number != ''
+    uses: scylladb/github-automation/.github/workflows/main_pr_events_jira_sync.yml@2410a588eb604bcec7d8cb69e7f9adf23550ddff
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    with:
+      caller_action: ${{ needs.event.outputs.action }}
+      pr_number: ${{ needs.event.outputs.pr_number }}
+      label: ${{ needs.event.outputs.label }}
+      requested_reviewer: ${{ needs.event.outputs.requested_reviewer }}
+    secrets:
+      caller_jira_auth: ${{ secrets.USER_AND_KEY_FOR_JIRA_AUTOMATION }}

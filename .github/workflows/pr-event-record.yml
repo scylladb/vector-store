@@ -1,0 +1,36 @@
+# Records a pull request event for pr-events.yml, which syncs it to Jira.
+#
+# For a fork PR this file comes from the PR, so it must not hold any secret or
+# permission, and pr-events.yml must not trust what it records.
+name: PR event
+
+on:
+  pull_request:
+    types: [opened, edited, ready_for_review, review_requested, labeled, unlabeled, closed]
+
+permissions: {}
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Record the event
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          ACTION: ${{ github.event.action }}
+          LABEL: ${{ github.event.label.name }}
+          REVIEWER: ${{ github.event.requested_reviewer.login }}
+        run: |
+          set -euo pipefail
+          mkdir pr-event
+          # printf, as echo would take a label such as -n for an option
+          printf '%s\n' "$PR_NUMBER" > pr-event/number
+          printf '%s\n' "$ACTION" > pr-event/action
+          printf '%s\n' "$LABEL" > pr-event/label
+          printf '%s\n' "$REVIEWER" > pr-event/requested_reviewer
+
+      - name: Upload the event as artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pr-event
+          path: pr-event/
