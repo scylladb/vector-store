@@ -59,6 +59,22 @@ An invalid value makes Vector Store fail at startup with an `invalid duration`
 error naming the value. The exception is `VECTOR_STORE_TLS_FILE_CHECK_INTERVAL`,
 which falls back to its default.
 
+## Docker image
+
+The `scylladb/vector-store` image runs the service as the unprivileged user and
+group `10001`. Files mounted into the container must be readable by it: the TLS
+certificate and key, the CA certificate for mTLS, the ScyllaDB password and
+certificate files, and `.env`. For example, to let only root and the service
+read a key:
+
+```sh
+chown root:10001 server.key
+chmod 640 server.key
+```
+
+If you cannot change the files, run the container as root with
+`docker run --user 0`.
+
 ## Development builds
 
 You need to install [Rust
