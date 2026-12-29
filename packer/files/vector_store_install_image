@@ -316,6 +316,8 @@ def install_observability_agents(arch):
 
 def install_node_exporter(arch):
     run('{_HOME}/node_exporter_install --arch {arch}'.format(arch=arch, _HOME=HOME_DIR,))
+    # the user node-exporter.service runs as
+    run('useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin node-exporter')
     run('cp {_HOME}/node-exporter.service /usr/lib/systemd/system/')
     run('cp {_HOME}/node-exporter-defaults /etc/default/node-exporter')
     run('systemctl daemon-reload')
