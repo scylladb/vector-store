@@ -12,18 +12,78 @@ on:
 env:
   VECTOR_VERSION: ${{ github.event_name == 'release' && github.event.release.tag_name || github.event.inputs.VECTOR_VERSION }}
 
+# the default for jobs that do not set their own
+permissions:
+  contents: read
+
 jobs:
+  # Nothing is built unless VECTOR_VERSION is an annotated tag of a reviewed
+  # commit. The jobs below check out the commit found here rather than the tag,
+  # which could be moved while they run, or share its name with a branch.
+  release-check-version:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.check.outputs.commit }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Check that the version is an annotated tag of a merged commit
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="refs/tags/${VECTOR_VERSION}"
+          if [[ "$(git cat-file -t "${tag}" 2> /dev/null)" != tag ]] ; then
+            echo "::error::${VECTOR_VERSION} is not an annotated tag"
+            exit 1
+          fi
+          commit=$(git rev-parse "${tag}^{commit}")
+
+          # A branch counts only if rulesets require a pull request with an
+          # approval for it and restrict its creation, as they do for master.
+          # Otherwise anybody with write access could push a commit to a new
+          # branch-X.Y and release it unreviewed.
+          branches=$(git for-each-ref --format='%(refname:lstrip=3)' refs/remotes/origin \
+            | grep -xE 'master|branch-[0-9]+\.[0-9]+')
+          for branch in ${branches} ; do
+            if ! git merge-base --is-ancestor "${commit}" "refs/remotes/origin/${branch}" ; then
+              continue
+            fi
+            protected=$(gh api "repos/${GH_REPO}/rules/branches/${branch}" --jq '
+              any(.[]; .type == "pull_request" and .parameters.required_approving_review_count >= 1)
+              and any(.[]; .type == "creation")')
+            if [[ "${protected}" == true ]] ; then
+              echo "${VECTOR_VERSION} is ${commit}, merged to ${branch}" | tee -a "$GITHUB_STEP_SUMMARY"
+              echo "commit=${commit}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::warning::${branch} holds ${commit}, but its rulesets do not protect it enough, see docs/releasing.md"
+          done
+          echo "::error::${VECTOR_VERSION} (${commit}) is not on master or on a release branch, see docs/releasing.md"
+          exit 1
+
   release-get-scylla-nightly-digest:
+    needs: ["release-check-version"]
     uses: $/.github/workflows/get-scylla-nightly-digest.yml
     with:
       use-latest-scylla-nightly: false
 
   release-build-validator:
+    needs: ["release-check-version"]
     uses: $/.github/workflows/build-validator.yml
     with:
       os: ${{ matrix.os }}
       arch: ${{ matrix.arch }}
-      ref: ${{ github.event_name == 'release' && github.event.release.tag_name || github.event.inputs.VECTOR_VERSION }}
+      ref: ${{ needs.release-check-version.outputs.commit }}
     strategy:
       fail-fast: false
       matrix:
@@ -35,11 +95,12 @@ jobs:
             arch: arm64
 
   release-build-vector-store:
+    needs: ["release-check-version"]
     uses: $/.github/workflows/build-vector-store.yml
     with:
       os: ${{ matrix.os }}
       arch: ${{ matrix.arch }}
-      ref: ${{ github.event_name == 'release' && github.event.release.tag_name || github.event.inputs.VECTOR_VERSION }}
+      ref: ${{ needs.release-check-version.outputs.commit }}
     strategy:
       fail-fast: false
       matrix:
@@ -76,7 +137,7 @@ jobs:
             arch: arm64
 
   release-build-docker-archive-sbom:
-    needs: ["release-run-validator-tests"]
+    needs: ["release-check-version", "release-run-validator-tests"]
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -97,7 +158,8 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
-          ref: ${{ env.VECTOR_VERSION }}
+          persist-credentials: false
+          ref: ${{ needs.release-check-version.outputs.commit }}
 
       - name: Install SBOM tooling (syft + cargo-cyclonedx) used by build-release
         run: |
@@ -159,11 +221,17 @@ jobs:
           path: vector-store-${{ env.VECTOR_VERSION }}.cdx.json
           if-no-files-found: warn
 
+  # This job and the two below publish the release or log in to a cloud, so they
+  # use the `release` environment: each waits for a reviewer, and only then gets
+  # the secrets, which are stored in the environment. The last job uses
+  # `release-followup`, which has no reviewer (docs/releasing.md).
+
   # Push the per-arch images built by the build job (no rebuild) and combine
   # them into a multi-arch manifest.
   push-docker:
     needs: [release-build-docker-archive-sbom]
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: read
     steps:
@@ -174,6 +242,7 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
+          persist-credentials: false
 
       - name: Download the docker image artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -269,6 +338,7 @@ jobs:
   upload-release-assets:
     needs: [release-build-docker-archive-sbom]
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: write     # to attach the assets to the release
     steps:
@@ -321,16 +391,18 @@ jobs:
           gh release upload "${VECTOR_VERSION}" "${assets[@]}" --clobber
 
   build-cloud-images:
-    needs: [push-docker, upload-release-assets]
+    needs: [release-check-version, push-docker, upload-release-assets]
     runs-on: ubuntu-latest
+    environment: release    # the AWS role trusts only this environment
     permissions:
       contents: write     # to attach the packer manifest to the release
-      id-token: write     # for GCP Workload Identity Federation
+      id-token: write     # to log in to AWS and GCP with OIDC
     steps:
       - name: Checkout repository
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
-          ref: ${{ env.VECTOR_VERSION }}
+          ref: ${{ needs.release-check-version.outputs.commit }}
+          persist-credentials: false
 
       - name: Setup Packer
         uses: hashicorp/setup-packer@d38faf1295e2cddabf3ce395dc78405b7877be2d # v3.0.0
@@ -340,8 +412,7 @@ jobs:
       - name: Setup AWS credentials
         uses: aws-actions/configure-aws-credentials@e7f100cf4c008499ea8adda475de1042d6975c7b # v6.2.0
         with:
-          aws-access-key-id: ${{ secrets.VECTOR_AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.VECTOR_AWS_SECRET_ACCESS_KEY }}
+          role-to-assume: ${{ secrets.VECTOR_AWS_ROLE_ARN }}
           aws-region: 'us-east-1'
 
       - name: Setup GCP credentials
@@ -390,6 +461,7 @@ jobs:
   announce:
     needs: [push-docker, build-cloud-images]
     runs-on: ubuntu-latest
+    environment: release-followup
     permissions:
       contents: read      # to read the release notes
     steps:

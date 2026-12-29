@@ -44,6 +44,12 @@ is published, or manually via Run workflow with `VECTOR_VERSION`, and runs on
 both amd64 and arm64 runners. Before building artifacts it runs the full
 validator test suite.
 
+The run fails before it builds anything unless the version is an annotated tag
+whose commit is on `master` or on a release branch. A release branch is named
+`branch-X.Y` and is needed only for a patch that cannot be cut from `master`.
+It counts only if repository rulesets require a pull request with at least one
+approval for it and restrict its creation, as they do for `master`.
+
 The `upload-release-assets` job attaches to the GitHub release the same set of
 files `scripts/upload-release` uploads by hand:
 
@@ -72,6 +78,40 @@ therefore never moves `latest`. To move it anywhere else, retag by hand:
 ```bash
 docker buildx imagetools create --tag scylladb/vector-store:latest scylladb/vector-store:X.Y.Z
 ```
+
+### Approval
+
+The jobs that publish the release or log in to a cloud wait until a reviewer of
+the GitHub environment `release` approves them, under **Review deployments** on
+the run page. A release needs two approvals, a minute or so apart:
+
+1. `push-docker` and `upload-release-assets`, after the tests and the build
+2. `build-cloud-images`, when these two are done
+
+Before the first approval, check that:
+
+- the run was started from `master` or from the version tag. A run uses the
+  workflow file of the ref it was started from, so another one could come with
+  a changed workflow.
+- the tag points to the commit you expect, and this commit is on `master` or on
+  a release branch.
+
+Rejecting a job fails the run without giving it any secret.
+
+`announce` runs about 25 minutes later, when the cloud images are ready. Its
+environment, `release-followup`, needs no approval.
+
+Required settings:
+
+- `release`: at least two reviewers, with **Prevent self-review** turned on.
+  Without it, a reviewer who started the release could approve it alone.
+- Both environments: deployments only from `master` and from version tags, and
+  no bypass for administrators.
+- A ruleset that limits who can create version tags. Nothing else protects the
+  secret of `release-followup`.
+
+GitHub creates a missing environment without any protection when a job uses it,
+so set up a deleted one again before the next release.
 
 ### Slack announcement
 
