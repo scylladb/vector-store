@@ -56,8 +56,9 @@ jobs:
       if: github.event_name == 'merge_group'
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        HEAD_REF: ${{ github.event.merge_group.head_ref }}
       run: |
-        pr=$(echo "${{ github.event.merge_group.head_ref }}" | sed -E 's|.*/pr-([0-9]+)-.*|\1|')
+        pr=$(echo "$HEAD_REF" | sed -E 's|.*/pr-([0-9]+)-.*|\1|')
         merge_labels=$(gh pr view $pr --repo ${{ github.repository }} --json labels --jq '[.labels[].name]')
         echo "merge_labels=$merge_labels" >> $GITHUB_OUTPUT
 
