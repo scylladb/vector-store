@@ -247,9 +247,10 @@ jobs:
   push-docker:
     needs: [release-build-docker-archive-sbom]
     runs-on: ubuntu-latest
-    environment: release
+    environment: release    # the Docker Hub connection trusts only this environment
     permissions:
       contents: read
+      id-token: write     # to log in to Docker Hub with OIDC
     steps:
       # only the tags are needed, to tell whether VECTOR_VERSION is the
       # newest GA release
@@ -274,10 +275,13 @@ jobs:
           done
 
       - name: Log in to Docker Hub
-        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        env:
+          # Without a password the action exchanges the OIDC token of this job
+          # for a Docker Hub token that is valid for an hour.
+          DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          username: scylladb    # the Docker Hub organization
 
       - name: Push per-arch images and multi-arch index
         run: |

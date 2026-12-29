@@ -113,6 +113,12 @@ Required settings:
   no bypass for administrators.
 - A ruleset that limits who can create version tags. Nothing else protects the
   secret of `release-followup`.
+- Docker Hub: an OIDC connection of the `scylladb` organization that accepts only
+  the subject `repo:scylladb/vector-store:environment:release` and allows only to
+  push images to `scylladb/vector-store`. The variable
+  `DOCKERHUB_OIDC_CONNECTIONID` of the environment `release` holds its ID, which
+  is not a secret. `push-docker` logs in with it, so there is no Docker Hub token
+  to store.
 
 GitHub creates a missing environment without any protection when a job uses it,
 so set up a deleted one again before the next release.
