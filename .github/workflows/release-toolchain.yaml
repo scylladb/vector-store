@@ -73,3 +73,11 @@ jobs:
           set -euo pipefail
           docker push "${DOCKER_TAG}"
 
+      - name: Show the digest to pin in scripts/run-with-release-toolchain
+        env:
+          DOCKER_TAG: ${{ steps.version.outputs.docker_tag }}
+        run: |
+          set -euo pipefail
+          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${DOCKER_TAG}")
+          echo "\`${DOCKER_TAG#*:}\`: \`${digest}\`" >> "$GITHUB_STEP_SUMMARY"
+

@@ -277,12 +277,23 @@ registry as
 `ghcr.io/scylladb/vector-store-toolchain:$toolchain_version-$rust_version-$TARGETARCH`.
 
 The `$toolchain_version` is defined in `scripts/build-docker-toolchain` and
-`$rust_version` is defined in `rust-toolchain.toml`. When CI processes PRs the
-image is built when versions differ from master and pulled otherwise. If PR
-with the versions changed is merged, the image must be built and pushed to the
-registry by using workflow `release-toolchain.yaml`.
+`$rust_version` is defined in `rust-toolchain.toml`.
+`scripts/run-with-release-toolchain` holds the digest of the published image
+for each architecture and pulls the image by it. When it has no digest for the
+current versions, it compares them with master. If they differ, as in a PR that
+changes them, it builds the image locally. If they are the same, it fails, so
+after such a PR is merged the builds of master and of PRs fail until all the
+steps below are done.
 
-When we change rust version we must release the toolchain. When we change
-`Dockerfile.toolchain` or `build-docker-toolchain` script in a way that affects
-the image, we must bump the `$toolchain_version` in `build-docker-toolchain`
-and release the toolchain.
+To change the Rust version:
+
+1. Set `channel` in `rust-toolchain.toml`.
+2. After the PR is merged, run the `release-toolchain.yaml` workflow on
+   `master`. It builds and pushes the image of both architectures.
+3. Open a second PR that updates both lines of the digest list in
+   `scripts/run-with-release-toolchain`: the version at the start of the line
+   and the digest. The summary of that run shows both.
+
+When we change `Dockerfile.toolchain` or `build-docker-toolchain` script in a
+way that affects the image, we must bump the `$toolchain_version` in
+`build-docker-toolchain` and do steps 2 and 3.
