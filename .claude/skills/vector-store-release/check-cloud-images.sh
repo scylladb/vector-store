@@ -8,8 +8,7 @@
 #   any provisioning step that failed without failing the build;
 # - from the release's packer manifest: the AWS regions each AMI was copied
 #   to, against the regions in the release's packer template;
-# - the images of the siren automation PR against the ones the trigger-siren
-#   job takes from the manifest.
+# - the images of the siren automation PR against the ones in the manifest.
 #
 # usage: check-cloud-images.sh <X.Y.Z> <release-run-id> <out-dir>
 #
@@ -24,7 +23,7 @@
 #   cloud-images.json   the release's packer manifest (a release asset)
 #   siren.diff          the diff of the siren automation PR
 #   siren-expected.txt  "<arch> aws <region>/<AMI>" and "<arch> gcp <image>"
-#                       lines that trigger-siren takes from the manifest: the
+#                       lines that siren has to take from the manifest: the
 #                       us-east-1 AMI of the last amazon-ebs build of each
 #                       architecture and the last googlecompute image. A re-run
 #                       appends its builds to the manifest, so only the last
@@ -155,9 +154,9 @@ jq -r '
     ' "${out}/cloud-images.json" | sort > "${out}/siren-expected.txt"
 
 title="feat(vectorstore): add version ${version} [automation]"
-# A new dispatch after a closed PR opens another one with the same title. The
-# newest (highest number) comes from the last dispatch, so it is the one the
-# manifest's last builds belong to; the search does not sort by age.
+# There can be several PRs with this title, e.g. one opened by hand after the
+# first was closed. The newest (highest number) is the one the manifest's last
+# builds belong to; the search does not sort by age.
 prs=$(gh pr list -R "${siren_repo}" --search "add version ${version} in:title" --state all \
     --json number,title,state -q ".[] | select(.title == \"${title}\") | \"\(.number) \(.state)\"" | sort -rn)
 if [[ -z ${prs} ]]; then
@@ -184,7 +183,7 @@ awk '
 
 echo "siren PR: $(gh pr view "${pr}" -R "${siren_repo}" --json url,state -q '.url + " (" + .state + ")"')"
 if diff "${out}/siren-expected.txt" "${out}/siren-actual.txt" > /dev/null; then
-    ok "siren PR #${pr} carries exactly the images trigger-siren took from the manifest:"
+    ok "siren PR #${pr} carries exactly the images of the manifest:"
     sed 's/^/  /' "${out}/siren-actual.txt"
 else
     fail "siren PR #${pr} differs from the manifest (< manifest, > PR):"

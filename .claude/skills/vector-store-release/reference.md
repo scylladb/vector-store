@@ -111,10 +111,10 @@ The `build-cloud-images` job builds the AWS and GCP images with packer from
 the release's tarballs, so it runs only after the release is published. A
 template change gets its first full run there: in CI no job runs packer. If
 the job fails, the release, the Docker images and the assets are already
-out, while `trigger-siren` and `announce` never run, since both need it. The
-release is public, unannounced and missing from siren. A transient failure
-can be re-run; a template bug needs a new release with a corrected
-template.
+out, while `announce` never runs and there are no images to register in
+siren. The release is public, unannounced and missing from siren. A
+transient failure can be re-run; a template bug needs a new release with a
+corrected template.
 
 1.16.0 was the first release built on the Ubuntu 26.04 template (#704). Its
 trial builds had not covered the subnet filter, the region copies, image

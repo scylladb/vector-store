@@ -192,69 +192,22 @@ authenticated.
 
 ## Registering the release in siren
 
-The release workflow registers a GA release with siren automatically: after
-`build-cloud-images` uploads the packer manifest, the `trigger-siren` job
-extracts the `us-east-1` amd64/arm64 AMI IDs and the GCP image name from it
-and hands them to siren's
-[add-vectorstore-ver](https://github.com/scylladb/siren/actions/workflows/add-vectorstore-ver.yml)
-workflow as a `workflow_dispatch` against siren's default branch. That
-workflow opens a `feat(vectorstore): add version X.Y.Z [automation]` PR
-against siren's `info/version/versions.yaml`. No manual step is needed for a
-GA release.
+The release workflow does not register the release in siren. Somebody with siren
+rights adds each GA release there by hand, with the image IDs from the packer
+manifest:
 
-The dispatch is authenticated with the `SIREN_REPO_TOKEN` Actions secret of
-`scylladb/vector-store` (provisioned in VECTOR-854). It must be a *secret*,
-not a repository variable of the same name — `secrets.` cannot read
-variables — and it must hold a fine-grained PAT owned by `scylladb`, listing
-`scylladb/siren` among its repositories, approved by the organization, and
-granting the `Actions: read and write` repository permission. `Actions` is
-the permission GitHub checks for starting a workflow; `Contents` is not
-needed. A PAT also expires, so note its expiry and rotate it before a release
-runs into it.
+- the `us-east-1` AMI of the last amd64 and of the last arm64 `amazon-ebs`
+  build. The `artifact_id` of a build is a comma-separated `region:ami` list.
+- the `artifact_id` of the last `googlecompute` build.
 
-Two caveats:
+A re-run of `build-cloud-images` appends its builds to the manifest, so only the
+last one of each kind counts.
 
-- Only GA `X.Y.Z` versions are dispatched. Pre-release and dev tags
-  (`1.6.1-rc0`, `X.Y.Z-dev`) skip the dispatch, because siren validates the
-  version against `^X.Y.Z$` and unconditionally moves its
-  `defaults.vectorstore` to the dispatched version. For the same reason,
-  releasing a patch on an *older* series still moves `defaults.vectorstore`
-  back to it — review the siren PR before merging in that case.
-- `workflow_dispatch` returns no run id, so the job cannot report the siren
-  run status. It logs the dispatched image IDs and a link to the siren
-  workflow page in its job summary — verify there that the run succeeded and
-  the PR appeared.
+The manifest is attached to the release as `vector-store-cloud-images-X.Y.Z.json`.
+A run started via `workflow_dispatch` attaches nothing to the release: download
+the `vector-store-cloud-images-X.Y.Z` artifact from the run page instead.
 
-If the dispatch fails, or the siren run does, the cloud images do not need to
-be rebuilt: re-run just the `trigger-siren` job, which re-reads the packer
-manifest artifact of the same workflow run. A rejection caused by the token,
-though, persists until the token is fixed, so re-running changes nothing.
-The job's error says which call failed, and GitHub's message, logged just
-above it, says whether the token is at fault:
-
-- `Bad credentials` — the token has expired or been revoked, or the secret
-  holds something that is not a token.
-- `Not Found` while reading siren's default branch — the token does not have
-  `scylladb/siren` among its repositories, or the organization has not
-  approved it.
-- `Resource not accessible by personal access token` while starting the
-  workflow — the token lacks `Actions: read and write`.
-
-Fix the token in the organization's settings, then re-run `trigger-siren`.
-Any other message need not be the token's fault: siren may have renamed the
-workflow or its inputs, or GitHub may be having an outage, in which case a
-plain re-run can help.
-
-To trigger siren by hand instead, start the same workflow the same way:
-[add-vectorstore-ver](https://github.com/scylladb/siren/actions/workflows/add-vectorstore-ver.yml)
-via `workflow_dispatch`, copying the version, the bare `us-east-1` amd64 and
-arm64 AMI IDs, and the GCP image name from the packer manifest. For a release
-started by publishing a GitHub release, the manifest is attached to the
-release as the `vector-store-cloud-images-X.Y.Z.json` asset; a release
-started via `workflow_dispatch` uploads no release asset, so download the
-`vector-store-cloud-images-X.Y.Z` workflow artifact from the run page
-instead. In the manifest the AWS `artifact_id` is a comma-separated
-`region:ami` list — use the AMI from the `us-east-1` entry.
+A patch on an older series must not become the default version in siren.
 
 ### Prerequisites
 

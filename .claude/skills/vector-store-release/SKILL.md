@@ -27,7 +27,7 @@ not a pre-release or a draft) starts the workflow, and its last job posts to
 | Release title | `vector-store-X.Y.Z` |
 | Workflow | `.github/workflows/release.yaml`, started by publishing the release; about 40 min (36–47 so far), of which `build-cloud-images` takes 23–30 |
 | Announcement | `#release-announce`, `@here`, from the notes' `<!-- slack-announcement` block |
-| siren | `scylladb/siren` PR `feat(vectorstore): add version X.Y.Z [automation]`, merged by someone with siren rights |
+| siren | `scylladb/siren` PR `feat(vectorstore): add version X.Y.Z [automation]`, opened by hand after the release (docs/releasing.md) and merged by someone with siren rights |
 
 ## Arguments
 
@@ -71,7 +71,7 @@ not a pre-release or a draft) starts the workflow, and its last job posts to
     run's image build log, the base image, kernel and sudo checks of each
     build and any provisioning command that failed without failing it; the
     regions each AMI was copied to; and the siren automation PR compared with
-    the images the release's packer manifest gives `trigger-siren` (step 8.4).
+    the images in the release's packer manifest (step 8.4).
 
   This file holds no command with a dollar sign followed by a digit: Claude
   Code replaces those with the skill's arguments when it loads the skill, so
@@ -288,8 +288,8 @@ Show the user, in one message:
    user should weigh (a toolchain change, an unmeasured risk). When
    `packer/` changed, say what its trial builds did not cover and what a
    failed `build-cloud-images` job leaves: the release, the Docker images and
-   the assets published, but no siren PR and no Slack post, since
-   `trigger-siren` and `announce` need it. A transient failure is re-run; a
+   the assets published, but no siren PR and no Slack post, since both need
+   the cloud images. A transient failure is re-run; a
    template bug needs a new release.
 
 Ask the calls the rules above leave open as separate questions, before the
@@ -360,20 +360,20 @@ Push only that tag, never `--tags`. For a patch on an older series, pass
    of the install script passed in every build, that no provisioning command
    failed while the build went on (the install script tolerates some, such
    as the swap setup), and that each AMI was copied to every region of the
-   template. It finds the automation
-   PR, `feat(vectorstore): add version X.Y.Z [automation]` (the newest one
-   when a re-run opened another, with a note that lists them), and checks that
-   it carries exactly the images the `trigger-siren` job took from the
-   release's packer manifest, each in its architecture's field: the
-   `us-east-1` AMI of the last `amazon-ebs` build of amd64 in `images.aws` and
-   of arm64 in `images-arm64.aws`, and the last `googlecompute` image in
-   `images.gcp`. A re-run appends its builds to the manifest, so an image of an
-   earlier attempt is in it too and must not be accepted. The PR
-   needs a merge by someone with siren rights; say
-   so in the report with its link. siren's workflow always moves
-   `defaults.vectorstore` to the dispatched version, so for a patch on an older
-   series the PR moves the default backwards: tell the user it must not be
-   merged as it is (docs/releasing.md, "Registering the release in siren").
+   template. It finds the automation PR, `feat(vectorstore): add version X.Y.Z
+   [automation]` (the newest one if there are several, with a note that lists
+   them), and checks that it carries exactly the images of the release's
+   packer manifest, each in its architecture's field: the `us-east-1` AMI of
+   the last `amazon-ebs` build of amd64 in `images.aws` and of arm64 in
+   `images-arm64.aws`, and the last `googlecompute` image in `images.gcp`. A
+   re-run appends its builds to the manifest, so an image of an earlier
+   attempt is in it too and must not be accepted. The PR needs a merge by
+   someone with siren rights; say so in the report with its link. Nothing opens
+   the PR on its own: if it is missing, the helper fails on it. Tell the user to
+   add the version to siren by hand (docs/releasing.md, "Registering the release
+   in siren"), and run the helper again when the PR is there. For a patch on an
+   older series, check that the PR does not move `defaults.vectorstore`
+   backwards; if it does, tell the user that it must not be merged as it is.
 
 ## 9. Report
 
