@@ -48,6 +48,17 @@ VMUTILS_URL = 'https://github.com/VictoriaMetrics/VictoriaMetrics/releases/downl
 VMUTILS_DIR = '/opt/vmutils'
 VMAGENT_BIN = VMUTILS_DIR + '/vmagent-prod'
 
+# Python packages that the scripts in this directory import. pip refuses a file
+# whose checksum is not listed; psutil has one for each architecture. To update
+# them, see "Updating the pinned tools and images" in docs/releasing.md
+PIP_REQUIREMENTS = '''\
+psutil==7.2.2 \\
+    --hash=sha256:076a2d2f923fd4821644f5ba89f059523da90dc9014e85f8e45a5774ca5bc6f9 \\
+    --hash=sha256:b0726cecd84f9474419d67252add4ac0cd9811b04d61123054b9fb6f57df6e9e
+traceback_with_variables==2.2.1 \\
+    --hash=sha256:ab6d75c72d26d61217962d11db44c98c62dccd2fedb2d4fb0ae4f9faf9db23c2
+'''
+
 # Oldest kernel the image may ship, per cloud: the first Ubuntu 26.04 kernels
 # with the fix for CVE-2026-98432, a remotely triggerable use-after-free in
 # IPv4 TCP. The packer template's dist-upgrade is expected to install at least
@@ -141,11 +152,13 @@ def pip_externally_managed():
     return os.path.exists(os.path.join(sysconfig.get_path('stdlib'), 'EXTERNALLY-MANAGED'))
 
 def install_pip_package():
-    try:
-        run('pip3 install {_BREAK_SYSTEM_PACKAGES} psutil traceback_with_variables'.format(_BREAK_SYSTEM_PACKAGES='--break-system-packages' if pip_externally_managed() else ''))
-    except Exception as e:
-        print("pip3 install failed" + str(e))
-        print(e.output)
+    # A failure stops the build: the swap setup needs these packages
+    requirements = '/tmp/requirements.txt' if dry_run else os.path.join(tempfile.mkdtemp(prefix='pip-'), 'requirements.txt')
+    write_file(requirements, PIP_REQUIREMENTS)
+    run('pip3 install {FLAGS} --only-binary :all: --require-hashes -r {REQ}'.format(FLAGS='--break-system-packages' if pip_externally_managed() else '', REQ=requirements))
+    if not dry_run:
+        shutil.rmtree(os.path.dirname(requirements))
+
 def get_swap_scripts():
     with open("{_HOME}/scylla_product.py".format(_HOME=HOME_DIR, ), "w") as f:
         f.write('PRODUCT="vector-store"\n')
@@ -302,11 +315,7 @@ def install_observability_agents(arch):
         raise RuntimeError('/etc/vector exists; Siren creates it and fails if it holds extra files')
 
 def install_node_exporter(arch):
-    try:
-        run('{_HOME}/node_exporter_install --arch {arch}'.format(arch=arch, _HOME=HOME_DIR,))
-    except Exception as e:
-        print("node_exporter_install failed" + str(e))
-        print(e.output)
+    run('{_HOME}/node_exporter_install --arch {arch}'.format(arch=arch, _HOME=HOME_DIR,))
     try:
         run('cp {_HOME}/node-exporter.service /usr/lib/systemd/system/')
     except Exception as e:
@@ -322,11 +331,7 @@ def install_node_exporter(arch):
     run('systemctl start node-exporter.service')
 
 def install_process_exporter():
-    try:
-        run('{_HOME}/install_process_exporter.sh'.format(_HOME=HOME_DIR,))
-    except Exception as e:
-        print("process_exporter_install failed" + str(e))
-        print(e.output)
+    run('{_HOME}/install_process_exporter.sh'.format(_HOME=HOME_DIR,))
 
 def install_service():
     run('cp {_HOME}/vector-store.service /etc/systemd/system/')
