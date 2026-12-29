@@ -316,16 +316,8 @@ def install_observability_agents(arch):
 
 def install_node_exporter(arch):
     run('{_HOME}/node_exporter_install --arch {arch}'.format(arch=arch, _HOME=HOME_DIR,))
-    try:
-        run('cp {_HOME}/node-exporter.service /usr/lib/systemd/system/')
-    except Exception as e:
-        print("could not place node-exporter file in user/lib/systemd" + str(e))
-        print(e.output)
-    try:
-        run('cp {_HOME}/node-exporter-defaults /etc/default/node-exporter')
-    except Exception as e:
-        print("could not place node-exporter defaults file" + str(e))
-        print(e.output)
+    run('cp {_HOME}/node-exporter.service /usr/lib/systemd/system/')
+    run('cp {_HOME}/node-exporter-defaults /etc/default/node-exporter')
     run('systemctl daemon-reload')
     run('systemctl enable node-exporter.service')
     run('systemctl start node-exporter.service')
