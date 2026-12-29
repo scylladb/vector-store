@@ -16,11 +16,17 @@ toolchain_version=1
 
 rust_version=$(grep channel ./rust-toolchain.toml | cut -d '"' -f 2)
 
+# A digest wins over the tag next to it, so after a Rust update that left the
+# base image alone docker would build the old toolchain without complaining.
+if ! grep -q "^FROM rust:$rust_version-bookworm@sha256:" ./scripts/Dockerfile.toolchain ; then
+    echo "error: rust-toolchain.toml asks for Rust $rust_version, but scripts/Dockerfile.toolchain does not start FROM rust:$rust_version-bookworm@sha256:<digest>" >&2
+    exit 1
+fi
+
 docker_tag=ghcr.io/scylladb/vector-store-toolchain:$toolchain_version-$rust_version-$TARGETARCH
 
 docker build \
     --platform linux/$TARGETARCH \
-    --build-arg RUST_VERSION=$rust_version \
     --label org.opencontainers.image.source=https://github.com/scylladb/vector-store \
     --label org.opencontainers.image.revision=$(git rev-parse HEAD) \
     --tag $docker_tag \

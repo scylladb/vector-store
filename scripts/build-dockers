@@ -14,8 +14,10 @@ vector_store_version=$(./scripts/run-with-release-toolchain cargo info vector-st
 # architectures
 archs="${*:-amd64 arm64}"
 
+# The base image is pinned, so it gets security fixes only when the digest is
+# updated: see docs/releasing.md
 dockerfile=$(cat <<EOF
-FROM redhat/ubi9-minimal
+FROM redhat/ubi9-minimal:9.9-1798010985@sha256:66d1fdeeb28ccb47a769750494fddba2b23ddbca7dc3958f67ede3ff1d501b3d
 ARG TARGETARCH
 RUN mkdir /opt/vector-store
 COPY target/\$TARGETARCH/release/vector-store /opt/vector-store
