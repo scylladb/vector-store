@@ -64,7 +64,6 @@ jobs:
       os: ${{ matrix.os }}
       arch: ${{ matrix.arch }}
       testcase: ${{ matrix.testcase }}
-      ref: ${{ github.event_name == 'release' && github.event.release.tag_name || github.event.inputs.VECTOR_VERSION }}
     strategy:
       fail-fast: false
       matrix:
