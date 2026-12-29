@@ -248,8 +248,37 @@ jobs:
         path: crates/vector-store/vector-store.cdx.json
         retention-days: 7
 
+  # Checks the workflows for security mistakes and fails on any finding.
+  # .github/zizmor.yml lists the accepted exceptions.
+  zizmor:
+    needs: ["rust-check-code-changes"]
+    if: needs.rust-check-code-changes.outputs.code-changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      with:
+        persist-credentials: false
+
+    # The action's commit decides which zizmor version is installed, so new
+    # checks cannot fail unrelated PRs. The action is newer than in the other
+    # jobs, because their version of it installs an older zizmor.
+    - name: Setup zizmor
+      uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+      with:
+        tool: zizmor
+
+    - name: Print zizmor version
+      run: zizmor --version
+
+    - name: Run zizmor checks
+      env:
+        # With a token zizmor also looks up the pinned actions on GitHub, e.g.
+        # to check that a commit belongs to the action's repository.
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: zizmor --strict-collection .
+
   rust-workflow-status:
-    needs: ["rust-check-code-changes", "cargo-clippy", "cargo-fmt", "cargo-test", "cargo-test-arm64", "cargo-test-in-progress", "cargo-deny", "cargo-machete", "cargo-sbom"]
+    needs: ["rust-check-code-changes", "cargo-clippy", "cargo-fmt", "cargo-test", "cargo-test-arm64", "cargo-test-in-progress", "cargo-deny", "cargo-machete", "cargo-sbom", "zizmor"]
     runs-on: ubuntu-latest
     if: always()
     steps:
@@ -301,6 +330,11 @@ jobs:
 
         if [[ "${{ needs.cargo-sbom.result }}" == "failure" ]]; then
           echo "cargo-sbom job failed"
+          return_code=1
+        fi
+
+        if [[ "${{ needs.zizmor.result }}" == "failure" ]]; then
+          echo "zizmor job failed"
           return_code=1
         fi
 

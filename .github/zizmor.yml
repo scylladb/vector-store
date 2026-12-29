@@ -1,0 +1,9 @@
+# Exceptions for the zizmor check (in .github/workflows/rust.yml). See
+# https://docs.zizmor.sh/configuration/
+rules:
+  dangerous-triggers:
+    ignore:
+      # It needs workflow_run to use the Jira secret, which a pull_request run
+      # from a fork does not get. It checks out nothing from the PR and takes
+      # from its run only fields that are validated first.
+      - pr-events.yml:15

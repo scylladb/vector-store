@@ -6,6 +6,7 @@ CARGO_TOOLS=(
     "cargo-deny"
     "cargo-machete"
     "cargo-cyclonedx"
+    "zizmor"
 )
 
 cargo install --locked "${CARGO_TOOLS[@]}" "$@"
