@@ -3,6 +3,7 @@
 # Copyright 2025-present ScyllaDB
 # SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
 
+import hashlib
 import os
 import sys
 import argparse
@@ -11,7 +12,12 @@ import argparse
 import subprocess
 from pathlib import Path
 
+# To update, see "Updating the pinned tools and images" in docs/releasing.md
 VERSION='1.9.1'
+SHA256={
+    'amd64': 'becb950ee80daa8ae7331d77966d94a611af79ad0d3307380907e0ec08f5b4e8',
+    'arm64': '848f139986f63232ced83babe3cad1679efdbb26c694737edc1f4fbd27b96203',
+}
 
 INSTALL_DIR='/usr/bin'
 
@@ -26,6 +32,11 @@ def run(cmd, shell=False):
         print(cmd,end =" ")
         print(e.output)
         raise
+
+def check_sha256(path, expected):
+    digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    if digest != expected:
+        raise RuntimeError('sha256 mismatch for {path}: expected {expected}, got {digest}'.format(path=path, expected=expected, digest=digest))
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Download and install prometheus node_exporter')
@@ -50,7 +61,8 @@ if __name__ == '__main__':
             print('node_exporter already installed, you can use `--force` to force reinstallation')
             sys.exit(1)
 
-    run('curl -L -o /var/tmp/node_exporter.tar.gz https://github.com/prometheus/node_exporter/releases/download/v{version}/node_exporter-{version}.linux-{arch}.tar.gz'.format(version=VERSION, arch=arch))
+    run('curl -fL --retry 3 --retry-delay 5 -o /var/tmp/node_exporter.tar.gz https://github.com/prometheus/node_exporter/releases/download/v{version}/node_exporter-{version}.linux-{arch}.tar.gz'.format(version=VERSION, arch=arch))
+    check_sha256('/var/tmp/node_exporter.tar.gz', SHA256[arch])
     run('tar -xvf /var/tmp/node_exporter.tar.gz  --wildcards --no-anchored -C {install_dir} node_exporter'.format(install_dir=INSTALL_DIR))
     os.remove('/var/tmp/node_exporter.tar.gz')
 

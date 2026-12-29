@@ -274,12 +274,58 @@ registry as
 `ghcr.io/scylladb/vector-store-toolchain:$toolchain_version-$rust_version-$TARGETARCH`.
 
 The `$toolchain_version` is defined in `scripts/build-docker-toolchain` and
-`$rust_version` is defined in `rust-toolchain.toml`. When CI processes PRs the
-image is built when versions differ from master and pulled otherwise. If PR
-with the versions changed is merged, the image must be built and pushed to the
-registry by using workflow `release-toolchain.yaml`.
+`$rust_version` is defined in `rust-toolchain.toml`.
+`scripts/run-with-release-toolchain` holds the digest of the published image
+for each architecture and pulls the image by it. When it has no digest for the
+current versions, it compares them with master. If they differ, as in a PR that
+changes them, it builds the image locally. If they are the same, it fails, so
+after such a PR is merged the builds of master and of PRs fail until all the
+steps below are done.
 
-When we change rust version we must release the toolchain. When we change
-`Dockerfile.toolchain` or `build-docker-toolchain` script in a way that affects
-the image, we must bump the `$toolchain_version` in `build-docker-toolchain`
-and release the toolchain.
+To change the Rust version:
+
+1. Set `channel` in `rust-toolchain.toml`, and the tag and digest of the base
+   image in `scripts/Dockerfile.toolchain`. The build fails when the two name
+   different versions. Get the digest of the multi-arch image with
+   `docker buildx imagetools inspect --format '{{.Manifest.Digest}}' rust:<version>-bookworm`.
+2. After the PR is merged, run the `release-toolchain.yaml` workflow on
+   `master`. It builds and pushes the image of both architectures.
+3. Open a second PR that updates both lines of the digest list in
+   `scripts/run-with-release-toolchain`: the version at the start of the line
+   and the digest. The summary of that run shows both.
+
+When we change `Dockerfile.toolchain` or `build-docker-toolchain` script in a
+way that affects the image, we must bump the `$toolchain_version` in
+`build-docker-toolchain` and do steps 2 and 3.
+
+## Updating the pinned tools and images
+
+The release build uses fixed versions of the third-party software it
+downloads, checked against a checksum or digest kept in this repository, so a
+changed download fails the build. The crates are covered by `Cargo.lock`, and
+`cargo-cyclonedx` by its exact version and `--locked`.
+
+Not pinned:
+
+- packages of the operating system, in the toolchain image and in the cloud
+  images
+- the Ubuntu image that the cloud images start from: the build takes the newest
+  one that Canonical published and then upgrades all its packages, so a fixed
+  image would not make the result reproducible
+
+| What | Where | Source of the checksum or digest |
+|---|---|---|
+| syft | `release.yaml`, `SYFT_*` | `syft_<version>_checksums.txt` of the [syft release](https://github.com/anchore/syft/releases) |
+| Packer | `release.yaml`, `PACKER_VERSION`, `PACKER_SHA256` | `https://releases.hashicorp.com/packer/<version>/packer_<version>_SHA256SUMS` |
+| Packer plugins | `release.yaml`, `PACKER_AMAZON_*`, `PACKER_GOOGLECOMPUTE_*` | `packer-plugin-<name>_v<version>_SHA256SUMS` of the [amazon](https://github.com/hashicorp/packer-plugin-amazon/releases) or [googlecompute](https://github.com/hashicorp/packer-plugin-googlecompute/releases) release, line `x5.0_linux_amd64.zip` |
+| Base of the Docker image | `scripts/build-dockers` | `docker buildx imagetools inspect redhat/ubi9-minimal:latest`; the tag to write next to it is in the image's `version` and `release` labels |
+| Vector, vmagent | `packer/files/vector_store_install_image`, `VECTOR_*`, `VMAGENT_VERSION`, `VMUTILS_SHA256` | keep in sync with Siren, see the comment there |
+| Python packages of the cloud images | `packer/files/vector_store_install_image`, `PIP_REQUIREMENTS` | "Download files" of the package on [PyPI](https://pypi.org): the wheels for x86_64 and aarch64, or the only one |
+| node_exporter | `packer/files/node_exporter_install`, `VERSION`, `SHA256` | `sha256sums.txt` of the [node_exporter release](https://github.com/prometheus/node_exporter/releases) |
+| process-exporter | `packer/files/install_process_exporter.sh`, `PROCESS_EXPORTER_*` | `checksums.txt` of the [process-exporter release](https://github.com/ncabatoff/process-exporter/releases) |
+| Toolchain image and its base | `scripts/run-with-release-toolchain`, `scripts/Dockerfile.toolchain` | see above |
+
+Pinned images do not pick up security fixes on their own. Before each release,
+compare the digest of `redhat/ubi9-minimal:latest` with the one in
+`scripts/build-dockers`, and if they differ, update it in a PR merged before
+the cut. The tools can wait until there is a reason to update them.

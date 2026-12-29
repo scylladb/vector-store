@@ -169,12 +169,20 @@ jobs:
           persist-credentials: false
           ref: ${{ needs.release-check-version.outputs.commit }}
 
+      # Pinned by version and checksum; to update them, see docs/releasing.md
       - name: Install SBOM tooling (syft + cargo-cyclonedx) used by build-release
+        env:
+          SYFT_VERSION: 1.51.1
+          SYFT_SHA256_AMD64: 8fcb33017a0dc1058298c923c436d19dfa68ae93968e0b423248542e3afb9fc3
+          SYFT_SHA256_ARM64: a7fd2b784e6664acd44719270574f6cd8c6864fc2b1700bf9099bd1cccda7d7f
         run: |
           set -euo pipefail
-          # syft-v1.51.1
-          export DOWNLOAD_TAG_INSTALL_SCRIPT=false
-          curl -sSfL https://raw.githubusercontent.com/anchore/syft/91a0032987d91b7411b52f6f5c185c5e7f775495/install.sh | sh -s -- -b /usr/local/bin v1.51.1
+          sha256_var="SYFT_SHA256_${TARGETARCH^^}"
+          archive="${RUNNER_TEMP}/syft.tar.gz"
+          curl -sSfL -o "${archive}" \
+            "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_${TARGETARCH}.tar.gz"
+          echo "${!sha256_var}  ${archive}" | sha256sum --check --strict
+          tar -xzf "${archive}" -C /usr/local/bin syft
           cargo install cargo-cyclonedx --version 0.5.9 --locked
 
       - name: Download vector-store artifact
@@ -412,10 +420,38 @@ jobs:
           ref: ${{ needs.release-check-version.outputs.commit }}
           persist-credentials: false
 
-      - name: Setup Packer
-        uses: hashicorp/setup-packer@d38faf1295e2cddabf3ce395dc78405b7877be2d # v3.0.0
-        with:
-          version: '1.10.0'
+      # Installed before the job gets any cloud credentials. Pinned by version
+      # and checksum; to update them, see docs/releasing.md. `packer plugins
+      # install` without --path would check a plugin only against the checksum
+      # file published next to it.
+      - name: Install Packer and its plugins
+        env:
+          PACKER_VERSION: 1.10.0
+          PACKER_SHA256: a8442e7041db0a7db48f468e353ee07fa6a7b35276ec62f60813c518ca3296c1
+          PACKER_AMAZON_VERSION: 1.3.9
+          PACKER_AMAZON_SHA256: c4de5f441958d02ca2a6efa6d156e3a2a8c2f556b68f7fd1832e53c90d1e605d
+          PACKER_GOOGLECOMPUTE_VERSION: 1.2.1
+          PACKER_GOOGLECOMPUTE_SHA256: b443f355c18d2fad639db62b3ee83b1b717b657b5cf3904016236615c54cccdd
+        run: |
+          set -euo pipefail
+          dir="${RUNNER_TEMP}/packer"
+          mkdir "${dir}"
+          fetch() { # url sha256
+            curl -sSfL -o "${dir}/archive.zip" "$1"
+            echo "$2  ${dir}/archive.zip" | sha256sum --check --strict
+            unzip -qo "${dir}/archive.zip" -d "${dir}"
+            rm "${dir}/archive.zip"
+          }
+          install_plugin() { # name version sha256
+            local binary="packer-plugin-$1_v$2_x5.0_linux_amd64"
+            fetch "https://github.com/hashicorp/packer-plugin-$1/releases/download/v$2/${binary}.zip" "$3"
+            "${dir}/packer" plugins install --path "${dir}/${binary}" "github.com/hashicorp/$1"
+          }
+          fetch "https://releases.hashicorp.com/packer/${PACKER_VERSION}/packer_${PACKER_VERSION}_linux_amd64.zip" "${PACKER_SHA256}"
+          install_plugin amazon "${PACKER_AMAZON_VERSION}" "${PACKER_AMAZON_SHA256}"
+          install_plugin googlecompute "${PACKER_GOOGLECOMPUTE_VERSION}" "${PACKER_GOOGLECOMPUTE_SHA256}"
+          # ahead of the packer the runner image may come with
+          echo "${dir}" >> "${GITHUB_PATH}"
 
       - name: Setup AWS credentials
         uses: aws-actions/configure-aws-credentials@e7f100cf4c008499ea8adda475de1042d6975c7b # v6.2.0
@@ -433,8 +469,6 @@ jobs:
         working-directory: packer
         run: |
           set -euo pipefail
-          packer plugins install github.com/hashicorp/googlecompute
-          packer plugins install github.com/hashicorp/amazon
           # AWS x86
           packer build -only=amazon-ebs -var vector_version="$VECTOR_VERSION" vector-store-template.json
           # AWS arm64

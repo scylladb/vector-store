@@ -12,25 +12,47 @@ TARGETARCH="${TARGETARCH:-amd64}"
 rust_version=$(grep channel ./rust-toolchain.toml | cut -d '"' -f 2)
 toolchain_version=$(grep '^toolchain_version=' ./scripts/build-docker-toolchain | cut -d '=' -f 2)
 
-docker_tag=ghcr.io/scylladb/vector-store-toolchain:$toolchain_version-$rust_version-$TARGETARCH
+docker_repo=ghcr.io/scylladb/vector-store-toolchain
+docker_version=$toolchain_version-$rust_version-$TARGETARCH
 
-# In the local repo master must exist, in CI origin/master must exist.
-[[ -n $(git branch --list master) ]] && master_branch=master || master_branch=origin/master
+# Digests of the published toolchain images. To add a new one, see
+# docs/releasing.md.
+case $docker_version in
+    1-1.100.1-amd64) digest=sha256:e9ad68cc13caf694eb8baf0127293ce9ae5d665cc32d88132dc185e606d1ae7e ;;
+    1-1.100.1-arm64) digest=sha256:08bbd221c03701a19dc2ef7fdd5896a842606972a7305e11caa7f8977a638334 ;;
+    *) digest= ;;
+esac
 
-rust_master_version=$(git show $master_branch:rust-toolchain.toml | grep channel | cut -d '"' -f 2)
-toolchain_master_version=0
-if out=$(git show $master_branch:scripts/build-docker-toolchain) ; then
-    toolchain_master_version=$(echo "$out" | grep '^toolchain_version=' | cut -d '=' -f 2)
-fi
+if [[ -n $digest ]] ; then
+    docker_image=$docker_repo@$digest
+else
+    # Only a change of the versions, which cannot have a published image yet,
+    # may build the image locally. With the versions of master it must exist.
+    # In the local repo master must exist, in CI origin/master must exist.
+    [[ -n $(git branch --list master) ]] && master_branch=master || master_branch=origin/master
+    rust_master_version=$(git show $master_branch:rust-toolchain.toml | grep channel | cut -d '"' -f 2)
+    toolchain_master_version=$(git show $master_branch:scripts/build-docker-toolchain | grep '^toolchain_version=' | cut -d '=' -f 2)
+    if [[ $rust_version == "$rust_master_version" ]] && [[ $toolchain_version == "$toolchain_master_version" ]] ; then
+        echo "error: scripts/run-with-release-toolchain has no digest for the toolchain image $docker_version, which $master_branch uses. Publish the image and add its digest, see docs/releasing.md" >&2
+        exit 1
+    fi
 
-if [[ $rust_version != $rust_master_version ]] || [[ $toolchain_version != $toolchain_master_version ]] ; then
-    ./scripts/build-docker-toolchain
+    # stdout belongs to the command run below, which callers capture
+    ./scripts/build-docker-toolchain >&2
+    docker_image=$docker_repo:$docker_version
 fi
 
 user_cargo_home=$CARGO_HOME
 [[ -z $user_cargo_home ]] && [[ -d "$HOME/.cargo" ]] && user_cargo_home="$HOME/.cargo"
 
-docker_cargo_home=$(docker run --rm $docker_tag sh -c 'echo $CARGO_HOME')
+# In / rustc is the one of the image. In the repo rustup would download the
+# version named in rust-toolchain.toml if the image had another one.
+image_info=$(docker run --rm --platform linux/$TARGETARCH -w / $docker_image sh -c 'echo "$CARGO_HOME $(rustc --version)"')
+read -r docker_cargo_home _ image_rust_version _ <<< "$image_info"
+if [[ $image_rust_version != "$rust_version" ]] ; then
+    echo "error: rust-toolchain.toml asks for Rust $rust_version, but the toolchain image $docker_image has '$image_rust_version'" >&2
+    exit 1
+fi
 
 if [[ -n $user_cargo_home ]] ; then
     mkdir -p "$user_cargo_home/git" "$user_cargo_home/registry"
@@ -59,5 +81,5 @@ docker run --rm \
     -v $tmp_rust_toolchain:"$repo/rust-toolchain.toml" \
     $mount_cargo \
     -w "$repo" \
-    $docker_tag \
+    $docker_image \
     "$@"
