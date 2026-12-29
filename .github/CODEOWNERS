@@ -1,0 +1,6 @@
+# GitHub asks these owners to review changes to the files in .github, this one
+# included, and to the scripts and image definitions that the workflows use.
+# An owner needs write access to the repository.
+/.github/ @ewienik @knowack1 @swasik
+/packer/ @ewienik @knowack1 @swasik
+/scripts/ @ewienik @knowack1 @swasik
