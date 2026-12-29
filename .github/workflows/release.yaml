@@ -1,13 +1,21 @@
 name: Vector Store Release
 
+# Disabled until VECTOR-1294 is done. A workflow needs a trigger, and no other
+# workflow calls this one, so workflow_call keeps it from ever starting. To
+# enable it, put back the triggers below and remove the notes about this in
+# docs/releasing.md and in the vector-store-release skill. It is also disabled
+# in the Actions tab, which stops the copies in older tags. After the merge, run:
+#   gh workflow enable release.yaml -R scylladb/vector-store
+#
+#   release:
+#     types: [released]
+#   workflow_dispatch:
+#     inputs:
+#       VECTOR_VERSION:
+#         description: 'Git tag / version to build from (e.g. 1.8.0)'
+#         required: true
 on:
-  release:
-    types: [released]
-  workflow_dispatch:
-    inputs:
-      VECTOR_VERSION:
-        description: 'Git tag / version to build from (e.g. 1.8.0)'
-        required: true
+  workflow_call:
 
 env:
   VECTOR_VERSION: ${{ github.event_name == 'release' && github.event.release.tag_name || github.event.inputs.VECTOR_VERSION }}
