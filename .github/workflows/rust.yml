@@ -179,7 +179,9 @@ jobs:
       uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
 
     - name: Setup cargo-deny
-      uses: taiki-e/install-action@894ed6ded408bba4b650a982305dc5353e661648 # cargo-deny
+      uses: taiki-e/install-action@fd2f5e3d644b484055ebf4268f474c565f148f25 # v2.81.9
+      with:
+        tool: cargo-deny
 
     - name: Print cargo-deny version
       run: cargo deny --version
@@ -200,7 +202,9 @@ jobs:
       uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
 
     - name: Setup cargo-machete
-      uses: taiki-e/install-action@d56616f1be134d33d513c59d577b2c0142b64a83 # cargo-machete
+      uses: taiki-e/install-action@fd2f5e3d644b484055ebf4268f474c565f148f25 # v2.81.9
+      with:
+        tool: cargo-machete
 
     - name: Print cargo-machete version
       run: cargo machete --version
@@ -221,7 +225,9 @@ jobs:
       uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
 
     - name: Setup cargo-cyclonedx
-      uses: taiki-e/install-action@4fb4bfc098655bcd1461f113b03ff34ffb480d16 # cargo-cyclonedx
+      uses: taiki-e/install-action@fd2f5e3d644b484055ebf4268f474c565f148f25 # v2.81.9
+      with:
+        tool: cargo-cyclonedx
 
     - name: Print cargo-cyclonedx version
       run: cargo cyclonedx --version
