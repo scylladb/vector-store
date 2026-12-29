@@ -18,6 +18,12 @@ itself, but publishing the release (the workflow listens for `released`, so
 not a pre-release or a draft) starts the workflow, and its last job posts to
 `#release-announce` with `@here`.
 
+**The release workflow is disabled** until VECTOR-1294 is done, so publishing a
+release would start nothing. Run this skill only as `dry-run` or `notes-only`,
+and tell the user why, until `.github/workflows/release.yaml` at the cut has its
+`release` trigger again and `gh workflow list -R scylladb/vector-store` lists
+Vector Store Release (it leaves out disabled workflows).
+
 ## Configuration
 
 | Setting | Value |

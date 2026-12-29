@@ -2,6 +2,10 @@
 
 ## Releasing vector-store
 
+> **The release workflow is disabled** until VECTOR-1294 is done. Publishing a
+> GitHub release starts nothing: no Docker images, release assets, cloud images
+> or announcement. Do not publish one before the workflow is enabled again.
+
 Building an architecture other than the host's requires qemu plus docker
 support for emulated builds. See
 https://docs.docker.com/build/building/multi-platform/. You can use
