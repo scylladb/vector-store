@@ -196,6 +196,19 @@ fn text_options(tokenizer: &str, positions: Positions) -> TextOptions {
     TextOptions::default().set_indexing_options(indexing)
 }
 
+/// Some queries take time quadratic in their length to parse, so the length has to be bounded.
+fn check_query_length(query: &str, limits: &QueryLimits) -> anyhow::Result<()> {
+    let length = query.len();
+    let max_length = limits.max_length;
+    if length > max_length.get() {
+        return Err(QueryError(format!(
+            "fts: the query has {length} bytes, more than the maximum of {max_length}"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 fn make_query(
     index: &tantivy::Index,
     text_field: tantivy::schema::Field,
@@ -447,6 +460,10 @@ pub(crate) fn new(
                             limit,
                             tx,
                         } => {
+                            if let Err(err) = check_query_length(&query, &limits) {
+                                _ = tx.send(Err(err));
+                                continue;
+                            }
                             let Some(index) = indexes.get(&index_key) else {
                                 _ = tx.send(Ok((vec![], vec![])));
                                 continue;
@@ -471,6 +488,10 @@ pub(crate) fn new(
                             documents,
                             tx,
                         } => {
+                            if let Err(err) = check_query_length(&query, &limits) {
+                                _ = tx.send(Err(err));
+                                continue;
+                            }
                             let Some(index) = indexes.get(&index_key) else {
                                 _ = tx.send(Err(anyhow!("fts: missing index {index_key}")));
                                 continue;
