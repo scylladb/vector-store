@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
  */
 
+use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::RwLock;
@@ -28,10 +29,12 @@ use tantivy::tokenizer::TextAnalyzer;
 use tantivy::tokenizer::WhitespaceTokenizer;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
+use tokio::sync::watch;
 use tracing::debug;
 use tracing::warn;
 
 use crate::Analyzer;
+use crate::Config;
 use crate::IndexKey;
 use crate::Limit;
 use crate::Positions;
@@ -58,14 +61,46 @@ use super::actor::FtsStats;
 use super::actor::FtsStatsR;
 use super::regex::check_regexes;
 
+/// Limits on the queries, taken from the configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QueryLimits {
+    /// In bytes.
+    max_length: NonZeroUsize,
+}
+
+impl QueryLimits {
+    /// The same number as the default of OpenSearch's `search.query.max_query_string_length`,
+    /// which counts characters.
+    const DEFAULT_MAX_LENGTH: NonZeroUsize = NonZeroUsize::new(32_000).unwrap();
+}
+
+impl From<&Config> for QueryLimits {
+    fn from(config: &Config) -> Self {
+        Self {
+            max_length: config
+                .fts_max_query_length
+                .unwrap_or(Self::DEFAULT_MAX_LENGTH),
+        }
+    }
+}
+
 pub(crate) struct TantivyIndexFactory {
+    config_rx: watch::Receiver<Arc<Config>>,
     worker: async_channel::Sender<Worker>,
     memory: mpsc::Sender<Memory>,
 }
 
 impl TantivyIndexFactory {
-    pub(crate) fn new(worker: async_channel::Sender<Worker>, memory: mpsc::Sender<Memory>) -> Self {
-        Self { worker, memory }
+    pub(crate) fn new(
+        config_rx: watch::Receiver<Arc<Config>>,
+        worker: async_channel::Sender<Worker>,
+        memory: mpsc::Sender<Memory>,
+    ) -> Self {
+        Self {
+            config_rx,
+            worker,
+            memory,
+        }
     }
 }
 
@@ -78,6 +113,7 @@ impl FtsIndexFactory for TantivyIndexFactory {
         new(
             index,
             table,
+            self.config_rx.clone(),
             self.worker.clone(),
             self.memory.clone(),
             COMMIT_INTERVAL,
@@ -353,6 +389,7 @@ fn handle_stats(index: &Index) -> FtsStatsR {
 pub(crate) fn new(
     index: FtsIndexConfiguration,
     table: Arc<RwLock<impl TableSearch + Send + Sync + 'static>>,
+    mut config_rx: watch::Receiver<Arc<Config>>,
     worker: async_channel::Sender<Worker>,
     memory: mpsc::Sender<Memory>,
     commit_interval: Duration,
@@ -361,7 +398,8 @@ pub(crate) fn new(
     let (tx, mut rx) = mpsc::channel::<FtsIndex>(perf::channel_size().into());
     tokio::spawn(async move {
         let key = index.key;
-        debug!("fts index actor starting for {key}");
+        let mut limits = QueryLimits::from(config_rx.borrow_and_update().as_ref());
+        debug!("fts index actor starting for {key} with {limits:?}");
         let mut indexes = Indexes::new(
             key.clone(),
             Arc::clone(&table),
@@ -375,6 +413,13 @@ pub(crate) fn new(
 
         loop {
             tokio::select! {
+                Ok(()) = config_rx.changed() => {
+                    let new_limits = QueryLimits::from(config_rx.borrow_and_update().as_ref());
+                    if limits != new_limits {
+                        limits = new_limits;
+                        debug!("fts index actor for {key} updated to {limits:?}");
+                    }
+                }
                 msg = rx.recv() => {
                     let Some(msg) = msg else {
                         break;
@@ -505,6 +550,7 @@ mod tests {
                 ..make_configuration()
             },
             table,
+            watch::channel(Arc::new(Config::default())).1,
             worker::new(),
             memory,
             TEST_COMMIT_INTERVAL,
@@ -745,6 +791,7 @@ mod tests {
         let sender = new(
             make_configuration(),
             table,
+            watch::channel(Arc::new(Config::default())).1,
             worker::new(),
             memory,
             TEST_COMMIT_INTERVAL,
@@ -767,6 +814,7 @@ mod tests {
         let sender = new(
             make_configuration(),
             table,
+            watch::channel(Arc::new(Config::default())).1,
             worker::new(),
             memory,
             Duration::from_secs(3600),
