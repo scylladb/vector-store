@@ -21,6 +21,7 @@ use crate::memory::Allocate;
 use crate::memory::Memory;
 use crate::memory::MemoryExt;
 use crate::perf;
+use crate::shipping_label::ShippingLabel;
 use crate::table::IndexId;
 use crate::table::Table;
 use crate::table::TableSearch;
@@ -240,6 +241,11 @@ where
     B: DiskannBackend,
 {
     match msg {
+        Message::Modify(VsIndexModify::MutationsInFlow { tx }) => {
+            _ = tx.send(Ok(perf::rows_in_flow()));
+            None
+        }
+
         Message::Modify(VsIndexModify::AddVector {
             partition_id,
             ref embedding,
@@ -270,6 +276,11 @@ where
         Message::Modify(VsIndexModify::RemoveVector { partition_id, .. }) => {
             let Some(partition) = partitions.get(&partition_id).cloned() else {
                 debug!("remove_vector: partition {partition_id:?} not found");
+                let Message::Modify(VsIndexModify::RemoveVector { shipping_label, .. }) = msg
+                else {
+                    unreachable!()
+                };
+                shipping_label.commit();
                 return None;
             };
             let size = Arc::clone(sizes.entry(partition_id.index_id()).or_default());
@@ -377,17 +388,35 @@ async fn process<T, B>(
         Message::Modify(VsIndexModify::AddVector {
             primary_id,
             embedding,
-            // Must not be dropped before the insert is done, or a remove of the row may run first
-            // and leave the vector indexed.
-            in_progress: _in_progress,
+            shipping_label,
             ..
-        }) => add_vector(backend.as_ref(), &partition, &size, primary_id, embedding).await,
+        }) => {
+            add_vector(
+                backend.as_ref(),
+                &partition,
+                &size,
+                primary_id,
+                embedding,
+                shipping_label,
+            )
+            .await
+        }
 
         Message::Modify(VsIndexModify::RemoveVector {
             primary_id,
-            in_progress: _in_progress,
+            shipping_label,
             ..
-        }) => remove_vector(backend.as_ref(), &partition, &params, &size, primary_id).await,
+        }) => {
+            remove_vector(
+                backend.as_ref(),
+                &partition,
+                &params,
+                &size,
+                primary_id,
+                shipping_label,
+            )
+            .await
+        }
 
         Message::Search(VsIndexSearch::Ann {
             embedding,
@@ -414,6 +443,7 @@ async fn process<T, B>(
 
         Message::Search(VsIndexSearch::FilteredAnn { .. })
         | Message::Search(VsIndexSearch::Count { .. })
+        | Message::Modify(VsIndexModify::MutationsInFlow { .. })
         | Message::Modify(VsIndexModify::RemovePartition { .. }) => {
             unreachable!()
         }
@@ -430,7 +460,8 @@ async fn add_vector<B: DiskannBackend>(
     partition: &Partition<B>,
     size: &AtomicUsize,
     primary_id: PrimaryId,
-    embedding: Vector,
+    embedding: Arc<Vector>,
+    shipping_label: ShippingLabel,
 ) {
     if let Err(err) = partition
         .index
@@ -445,6 +476,7 @@ async fn add_vector<B: DiskannBackend>(
         warn!("add_vector: failed to insert vector: {err}");
     } else {
         size.fetch_add(1, Ordering::Relaxed);
+        shipping_label.commit();
     }
 }
 
@@ -454,6 +486,7 @@ async fn remove_vector<B: DiskannBackend>(
     params: &DiskannParams,
     size: &AtomicUsize,
     primary_id: PrimaryId,
+    shipping_label: ShippingLabel,
 ) {
     if let Err(err) = partition
         .index
@@ -469,6 +502,7 @@ async fn remove_vector<B: DiskannBackend>(
         warn!("remove_vector: failed to delete vector: {err}");
     } else {
         size.fetch_sub(1, Ordering::Relaxed);
+        shipping_label.commit();
     }
 }
 
@@ -740,8 +774,8 @@ mod tests {
         )
         .unwrap();
 
-        let embeddings: Vec<Vector> = (0..5)
-            .map(|i| Vector::from(vec![i as f32, i as f32]))
+        let embeddings: Vec<_> = (0..5)
+            .map(|i| Arc::new(Vector::from(vec![i as f32, i as f32])))
             .collect();
 
         let backend = inmem::InmemBackend::new();
@@ -763,6 +797,7 @@ mod tests {
                 &size,
                 PrimaryId::from(i as u64),
                 embedding,
+                ShippingLabel::empty(),
             )
             .await;
         }

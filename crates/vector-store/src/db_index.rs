@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
  */
 
-use crate::AsyncInProgress;
 use crate::ColumnName;
 use crate::Config;
 use crate::DbDriver;
@@ -20,13 +19,18 @@ use crate::NonemptyBox;
 use crate::Percentage;
 use crate::PrimaryKey;
 use crate::Progress;
+use crate::ShippingLabel;
 use crate::Timestamp;
 use crate::Vector;
 use crate::db_cdc;
 use crate::db_cdc::CdcReaderConfig;
+use crate::db_fetch;
+use crate::db_fetch::DbFetch;
+use crate::db_fetch::DbFetchExt;
 use crate::db_value::DbValue;
 use crate::internals::Internals;
 use crate::invariant_key::InvariantKey;
+use crate::memory::Memory;
 use crate::node_state::Event;
 use crate::node_state::NodeState;
 use crate::node_state::NodeStateExt;
@@ -68,8 +72,10 @@ use tracing::trace;
 use tracing::warn;
 
 type GetTableColumnsR = Arc<HashMap<ColumnName, NativeType>>;
-type RangeScanResult =
-    anyhow::Result<Pin<Box<dyn Stream<Item = DbIndexedRow> + std::marker::Send>>, anyhow::Error>;
+type RangeScanResult = anyhow::Result<
+    Pin<Box<dyn Stream<Item = anyhow::Result<DbIndexedRow>> + std::marker::Send>>,
+    anyhow::Error,
+>;
 
 const START_RETRY_TIMEOUT: Duration = Duration::from_millis(100);
 const RETRY_TIMEOUT_LIMIT: Duration = Duration::from_secs(16);
@@ -226,11 +232,12 @@ pub(crate) async fn new<T: DbDriver>(
     metadata: IndexMetadata,
     node_state: mpsc::Sender<NodeState>,
     internals: mpsc::Sender<Internals>,
+    memory: mpsc::Sender<Memory>,
     metrics: Arc<Metrics>,
     cdc_error_notify: Arc<Notify>,
 ) -> anyhow::Result<(
     mpsc::Sender<DbIndex>,
-    mpsc::Receiver<(DbIndexedRow, AsyncInProgress)>,
+    mpsc::Receiver<(DbIndexedRow, ShippingLabel)>,
 )> {
     let key = metadata.key();
 
@@ -242,9 +249,16 @@ pub(crate) async fn new<T: DbDriver>(
     let statements =
         Arc::new(Statements::new(db_driver.clone(), db_session.clone(), metadata.clone()).await?);
 
-    let semaphore = Arc::new(Semaphore::new(concurrency_limit()));
-
     let fetch_permits = Arc::new(Semaphore::new(concurrency_limit()));
+
+    let db_fetch = db_fetch::new(
+        db_driver.clone(),
+        db_session.clone(),
+        &metadata,
+        tx_embeddings.clone(),
+        memory,
+    )
+    .await?;
 
     // Create wide-framed CDC actor
     let cdc_wide = db_cdc::new(
@@ -255,7 +269,7 @@ pub(crate) async fn new<T: DbDriver>(
         internals.clone(),
         metrics.clone(),
         tx_embeddings.clone(),
-        Arc::clone(&semaphore),
+        db_fetch.clone(),
         CdcReaderConfig::Wide,
     );
 
@@ -268,7 +282,7 @@ pub(crate) async fn new<T: DbDriver>(
         internals,
         metrics,
         tx_embeddings.clone(),
-        semaphore,
+        db_fetch.clone(),
         CdcReaderConfig::Fine,
     );
 
@@ -296,10 +310,11 @@ pub(crate) async fn new<T: DbDriver>(
 
             info!("starting full scan on {}", metadata.key());
 
-            let mut initial_scan = Box::pin(
-                Arc::clone(&statements)
-                    .initial_scan(tx_embeddings.clone(), completed_scan_length.clone()),
-            );
+            let mut initial_scan = Box::pin(Arc::clone(&statements).initial_scan(
+                tx_embeddings.clone(),
+                db_fetch,
+                completed_scan_length.clone(),
+            ));
 
             // Initial scan and message processing loop
             let cancel = loop {
@@ -591,12 +606,13 @@ impl<T: DbDriver> Statements<T> {
     /// to send read embeddings into the pipeline.
     async fn initial_scan(
         self: Arc<Self>,
-        tx: mpsc::Sender<(DbIndexedRow, AsyncInProgress)>,
+        tx_indexed_row: mpsc::Sender<(DbIndexedRow, ShippingLabel)>,
+        db_fetch: mpsc::Sender<DbFetch>,
         completed_scan_length: Arc<AtomicU64>,
     ) -> anyhow::Result<()> {
         let ranges = self.fullscan_ranges().await?;
         let concurrency = self.nr_parallel_queries().await?;
-        #[cfg(feature = "in-progress")]
+        #[cfg(any(test, feature = "test-utils"))]
         let db_driver = self.db_driver.clone();
         scan_ranges(
             ranges,
@@ -608,9 +624,10 @@ impl<T: DbDriver> Statements<T> {
                         error!("Error during scan of the range ({begin:?}, {end:?}): {err}",);
                     })
             },
-            tx,
+            tx_indexed_row,
+            db_fetch,
             completed_scan_length,
-            #[cfg(feature = "in-progress")]
+            #[cfg(any(test, feature = "test-utils"))]
             db_driver,
         )
         .await
@@ -676,7 +693,7 @@ impl<T: DbDriver> Statements<T> {
         &self,
         begin: Token,
         end: Token,
-    ) -> anyhow::Result<BoxStream<'static, DbIndexedRow>> {
+    ) -> anyhow::Result<BoxStream<'static, anyhow::Result<DbIndexedRow>>> {
         // last values columns are value and writetime
         let columns_len_expected = self.primary_key_columns.len().get()
             + (self.target_columns.len().get()
@@ -700,7 +717,7 @@ impl<T: DbDriver> Statements<T> {
             .await?
             .map_ok(move |mut row| {
                 if row.columns.len() != columns_len_expected {
-                    debug!(
+                    error!(
                         "range_scan_stream: bad length of columns: {} != {}",
                         row.columns.len(),
                         columns_len_expected
@@ -725,80 +742,109 @@ impl<T: DbDriver> Statements<T> {
                     operation: DbIndexedOperation::Upsert(values),
                 })
             })
-            .filter_map(|value| async move {
-                value
-                    .inspect_err(|err| debug!("range_scan_stream: problem with parsing row: {err}"))
-                    .ok()
-                    .flatten()
-            })
+            .filter_map(|row| async move { row.transpose() })
             .boxed())
     }
 }
 
-/// Streams the rows of every range into `tx`, limiting the number of concurrently scanned ranges
-/// to `concurrency`. Each row is tagged with an `AsyncInProgress::Fullscan` guard; a range
-/// contributes its number of tokens to `completed_scan_length` once the pipeline has dropped all
-/// of its guards. The future resolves only after every range has been acknowledged this way.
-/// Dropping the returned future aborts in-flight range tasks.
+/// Streams the rows of every range into `tx_indexed_row`, limiting the number of concurrently
+/// scanned ranges to `concurrency`. Each row is tagged with a `ShippingLabel::fullscan` guard; a
+/// range contributes its number of tokens to `completed_scan_length` once the pipeline has dropped
+/// all of its guards. The future resolves only after every range has been acknowledged this way.
+/// When range scan fails with an error, it will be repeated. Dropping the returned future aborts
+/// in-flight range tasks.
 async fn scan_ranges(
     ranges: impl IntoIterator<Item = (Token, Token)>,
     concurrency: NonZeroUsize,
     rows: impl AsyncFn(Token, Token) -> RangeScanResult,
-    tx: mpsc::Sender<(DbIndexedRow, AsyncInProgress)>,
+    tx_indexed_row: mpsc::Sender<(DbIndexedRow, ShippingLabel)>,
+    db_fetch: mpsc::Sender<DbFetch>,
     completed_scan_length: Arc<AtomicU64>,
-    #[cfg(feature = "in-progress")] db_driver: impl DbDriver,
+    #[cfg(any(test, feature = "test-utils"))] db_driver: impl DbDriver,
 ) -> anyhow::Result<()> {
     let semaphore_capacity = concurrency.get();
     let semaphore = Arc::new(Semaphore::new(semaphore_capacity));
     let mut range_tasks = JoinSet::new();
+    let mut ranges = ranges.into_iter();
 
-    for (begin, end) in ranges {
+    loop {
+        let (begin, end) = if let Some(range) = ranges.next() {
+            range
+        } else {
+            match range_tasks.join_next().await {
+                None => break,
+                Some(Err(err)) => {
+                    error!("full scan range task failed: {err}");
+                    continue;
+                }
+                Some(Ok(Some(range))) => range,
+                Some(Ok(None)) => continue,
+            }
+        };
+
         let permit = Arc::clone(&semaphore).acquire_owned().await.unwrap();
 
         let length = range_length(begin, end);
         let range_rows = rows(begin, end).await?;
-        let tx = tx.clone();
+        let tx_indexed_row = tx_indexed_row.clone();
+        let db_fetch = db_fetch.clone();
         let scan_length = completed_scan_length.clone();
-        #[cfg(feature = "in-progress")]
+        #[cfg(any(test, feature = "test-utils"))]
         let db_driver = db_driver.clone();
         range_tasks.spawn(async move {
-            let (tx_in_progress, mut rx_in_progress) = mpsc::channel(1);
-            range_rows
-                .for_each(move |row| {
-                    let tx = tx.clone();
-                    let tx_in_progress = tx_in_progress.clone();
-                    #[cfg(feature = "in-progress")]
+            let (tx_in_progress_guard, mut rx_in_progress_guard) = mpsc::channel(1);
+            let scan_result = range_rows
+                .try_for_each(move |row| {
+                    let tx_indexed_row = tx_indexed_row.clone();
+                    let tx_in_progress_guard = tx_in_progress_guard.clone();
+                    let db_fetch = db_fetch.clone();
+                    #[cfg(any(test, feature = "test-utils"))]
                     let db_driver = db_driver.clone();
                     async move {
-                        let async_in_progress = AsyncInProgress::fullscan(tx_in_progress);
-
-                        #[cfg(feature = "in-progress")]
-                        let async_in_progress = async_in_progress.with_in_progress_guard(
-                            db_driver.make_in_progress_guard(&row.primary_key),
+                        let Some(fetch_retry) = db_fetch.reserve_retry().await else {
+                            debug!("Missing FetchRetry for index");
+                            return Ok(());
+                        };
+                        let shipping_label = ShippingLabel::fullscan(
+                            row.primary_key.clone(),
+                            row.operation.timestamp(),
+                            fetch_retry,
+                            tx_in_progress_guard,
                         );
 
-                        _ = tx.send((row, async_in_progress)).await;
+                        #[cfg(any(test, feature = "test-utils"))]
+                        let shipping_label = shipping_label.pipe(|shipping_label| {
+                            if let Some(in_progress_guard) =
+                                db_driver.make_in_progress_guard(&row.primary_key)
+                            {
+                                shipping_label.with_in_progress_guard(in_progress_guard)
+                            } else {
+                                shipping_label
+                            }
+                        });
+
+                        _ = tx_indexed_row.send((row, shipping_label)).await;
+                        Ok(())
                     }
                 })
                 .await;
-
             // All rows of this range have been sent. Let the next range start now by dropping
             // the permit, then wait for their acknowledgements.
             drop(permit);
 
             // wait until all in-progress markers are dropped
-            while rx_in_progress.recv().await.is_some() {
-                rx_in_progress.len();
+            while rx_in_progress_guard.recv().await.is_some() {
+                rx_in_progress_guard.len();
             }
 
-            scan_length.fetch_add(length, Ordering::Relaxed);
+            if let Err(err) = scan_result {
+                warn!("retrying scan range because of: {err:#}");
+                Some((begin, end))
+            } else {
+                scan_length.fetch_add(length, Ordering::Relaxed);
+                None
+            }
         });
-    }
-
-    while let Some(result) = range_tasks.join_next().await {
-        if let Err(err) = result {
-            error!("full scan range task failed: {err}");
-        }
     }
 
     Ok(())
@@ -1019,11 +1065,11 @@ mod tests {
     use crate::IndexOptionsVs;
     use crate::Quantization;
     use crate::SpaceType;
-    #[cfg(not(feature = "in-progress"))]
+    use crate::db_driver::tests::MockDbDriver;
+    use crate::db_fetch::tests::mock_db_fetch;
     use futures::stream;
     use rstest::rstest;
     use std::assert_matches;
-    #[cfg(not(feature = "in-progress"))]
     use tokio::task;
     use uuid::Uuid;
 
@@ -1455,10 +1501,8 @@ mod tests {
         assert_eq!(&*decode_types, &[None, Some(NativeType::Decimal)]);
     }
 
-    #[cfg(not(feature = "in-progress"))]
-    type Rx = mpsc::Receiver<(DbIndexedRow, AsyncInProgress)>;
+    type Rx = mpsc::Receiver<(DbIndexedRow, ShippingLabel)>;
 
-    #[cfg(not(feature = "in-progress"))]
     fn row(i: i64) -> DbIndexedRow {
         DbIndexedRow {
             primary_key: PrimaryKey::from(vec![CqlValue::Int(i as i32)]),
@@ -1470,22 +1514,18 @@ mod tests {
         (Token::new(begin), Token::new(end))
     }
 
-    #[cfg(not(feature = "in-progress"))]
     fn single_token_ranges(count: usize) -> impl Iterator<Item = (Token, Token)> {
         (0..count as i64).map(|i| token_range(i, i))
     }
 
-    #[cfg(not(feature = "in-progress"))]
     fn single_row_range(begin: Token) -> RangeScanResult {
-        Ok(stream::iter([row(begin.value())]).boxed())
+        Ok(stream::iter([Ok(row(begin.value()))]).boxed())
     }
 
-    #[cfg(not(feature = "in-progress"))]
     fn concurrency(n: usize) -> NonZeroUsize {
         NonZeroUsize::new(n).unwrap()
     }
 
-    #[cfg(not(feature = "in-progress"))]
     fn spawn_consumer_acking_immediately(mut rx: Rx) -> task::JoinHandle<usize> {
         tokio::spawn(async move {
             let mut received = 0;
@@ -1501,26 +1541,28 @@ mod tests {
     /// releases its permit once its rows are sent, not once they are acknowledged. If a range held
     /// its permit until the acknowledgement, the `AsyncInProgress` guards of the next ranges would
     /// never arrive and the test would fail on the timeout.
-    #[cfg(not(feature = "in-progress"))]
     #[rstest]
     #[timeout(Duration::from_secs(5))]
     #[tokio::test]
     async fn opens_next_ranges_while_rows_of_open_ranges_are_unacknowledged() {
         const RANGES: usize = 8;
         let (tx, mut rx) = mpsc::channel(1);
+        let (tx_fetch, _) = mock_db_fetch(100);
         let completed = Arc::new(AtomicU64::new(0));
         tokio::spawn(scan_ranges(
             single_token_ranges(RANGES),
             concurrency(2),
             async |begin, _| single_row_range(begin),
             tx,
+            tx_fetch,
             Arc::clone(&completed),
+            MockDbDriver,
         ));
 
         let mut unacknowledged = Vec::new();
         for _ in 0..RANGES {
-            let (_row, in_progress) = rx.recv().await.unwrap();
-            unacknowledged.push(in_progress);
+            let (_row, shipping_label) = rx.recv().await.unwrap();
+            unacknowledged.push(shipping_label);
         }
 
         assert_eq!(unacknowledged.len(), RANGES);
@@ -1528,7 +1570,6 @@ mod tests {
         assert_eq!(completed.load(Ordering::Relaxed), 0);
     }
 
-    #[cfg(not(feature = "in-progress"))]
     #[rstest]
     #[timeout(Duration::from_secs(5))]
     #[tokio::test]
@@ -1541,6 +1582,7 @@ mod tests {
             token_range(100, 149),
         ];
         let (tx, rx) = mpsc::channel(1);
+        let (tx_fetch, _) = mock_db_fetch(100);
         let completed = Arc::new(AtomicU64::new(0));
         let consumer = spawn_consumer_acking_immediately(rx);
 
@@ -1549,7 +1591,9 @@ mod tests {
             concurrency(2),
             async |begin, _| single_row_range(begin),
             tx,
+            tx_fetch,
             Arc::clone(&completed),
+            MockDbDriver,
         )
         .await
         .unwrap();
@@ -1558,12 +1602,12 @@ mod tests {
         assert_eq!(completed.load(Ordering::Relaxed), 10 + 20 + 30 + 40 + 50);
     }
 
-    #[cfg(not(feature = "in-progress"))]
     #[rstest]
     #[timeout(Duration::from_secs(5))]
     #[tokio::test]
     async fn range_failing_to_open_fails_the_scan() {
         let (tx, rx) = mpsc::channel(1);
+        let (tx_fetch, _) = mock_db_fetch(100);
         let consumer = spawn_consumer_acking_immediately(rx);
 
         let result = scan_ranges(
@@ -1577,7 +1621,9 @@ mod tests {
                 }
             },
             tx,
+            tx_fetch,
             Arc::new(AtomicU64::new(0)),
+            MockDbDriver,
         )
         .await;
 

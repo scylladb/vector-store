@@ -3,26 +3,31 @@
  * SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
  */
 
-use crate::AsyncInProgress;
 use crate::IndexKey;
 use crate::Limit;
 use crate::PrimaryKey;
+use crate::ShippingLabel;
 use crate::table::PrimaryId;
 use crate::vs_index::CountR;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
 pub(crate) type PatternLikeR = anyhow::Result<Vec<PrimaryKey>>;
 
 pub(crate) enum PatternIndex {
+    MutationsInFlow {
+        tx: oneshot::Sender<anyhow::Result<NonZeroUsize>>,
+    },
     AddDocument {
         primary_id: PrimaryId,
-        document: String,
-        in_progress: AsyncInProgress,
+        document: Arc<String>,
+        shipping_label: ShippingLabel,
     },
     RemoveDocument {
         primary_id: PrimaryId,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     },
     Count {
         index_key: IndexKey,
@@ -34,36 +39,45 @@ pub(crate) enum PatternIndex {
         limit: Limit,
         tx: oneshot::Sender<PatternLikeR>,
     },
+    Commit,
 }
 
 pub(crate) trait PatternIndexExt {
+    async fn mutations_in_flow(&self) -> anyhow::Result<NonZeroUsize>;
     async fn add_document(
         &self,
         primary_id: PrimaryId,
-        document: String,
-        in_progress: AsyncInProgress,
+        document: Arc<String>,
+        shipping_label: ShippingLabel,
     ) -> anyhow::Result<()>;
     async fn remove_document(
         &self,
         primary_id: PrimaryId,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) -> anyhow::Result<()>;
     async fn count(&self, index_key: IndexKey) -> CountR;
     async fn like(&self, index_key: IndexKey, pattern: String, limit: Limit) -> PatternLikeR;
+    async fn commit(&self);
 }
 
 impl PatternIndexExt for mpsc::Sender<PatternIndex> {
+    async fn mutations_in_flow(&self) -> anyhow::Result<NonZeroUsize> {
+        let (tx, rx) = oneshot::channel();
+        self.send(PatternIndex::MutationsInFlow { tx }).await?;
+        rx.await?
+    }
+
     async fn add_document(
         &self,
         primary_id: PrimaryId,
-        document: String,
-        in_progress: AsyncInProgress,
+        document: Arc<String>,
+        shipping_label: ShippingLabel,
     ) -> anyhow::Result<()> {
         Ok(self
             .send(PatternIndex::AddDocument {
                 primary_id,
                 document,
-                in_progress,
+                shipping_label,
             })
             .await?)
     }
@@ -71,12 +85,12 @@ impl PatternIndexExt for mpsc::Sender<PatternIndex> {
     async fn remove_document(
         &self,
         primary_id: PrimaryId,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) -> anyhow::Result<()> {
         Ok(self
             .send(PatternIndex::RemoveDocument {
                 primary_id,
-                in_progress,
+                shipping_label,
             })
             .await?)
     }
@@ -97,5 +111,9 @@ impl PatternIndexExt for mpsc::Sender<PatternIndex> {
         })
         .await?;
         rx.await?
+    }
+
+    async fn commit(&self) {
+        _ = self.send(PatternIndex::Commit).await;
     }
 }

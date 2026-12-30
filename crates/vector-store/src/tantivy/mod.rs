@@ -5,9 +5,22 @@
 
 mod memory_directory;
 
+use crate::IndexKey;
+use crate::ShippingLabel;
+use crate::memory::Allocate;
+use crate::memory::Memory;
+use crate::memory::MemoryExt;
+use crate::perf;
+use crate::table::IndexId;
+use crate::table::PrimaryId;
+use crate::table::TableSearch;
+use crate::worker::Worker;
+use crate::worker::WorkerExt;
+use anyhow::anyhow;
 use std::collections::BTreeMap;
 use std::collections::btree_map;
 use std::mem;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -15,8 +28,6 @@ use std::sync::RwLock;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-
-use anyhow::anyhow;
 use tantivy::Directory;
 use tantivy::IndexWriter;
 use tantivy::Opstamp;
@@ -37,22 +48,15 @@ use tokio::sync::SemaphorePermit;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
+use tracing::Instrument;
 use tracing::error;
-
-use crate::AsyncInProgress;
-use crate::IndexKey;
-use crate::memory::Allocate;
-use crate::memory::Memory;
-use crate::memory::MemoryExt;
-use crate::perf;
-use crate::table::IndexId;
-use crate::table::PrimaryId;
-use crate::table::TableSearch;
-use crate::worker::Worker;
-use crate::worker::WorkerExt;
+use tracing::error_span;
 
 pub(crate) const COMMIT_INTERVAL: Duration = Duration::from_secs(1);
-pub(crate) const MAX_UNCOMMITTED_THRESHOLD: usize = 10_000;
+pub(crate) const MAX_UNCOMMITTED_THRESHOLD: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
+pub(crate) const MUTATIONS_IN_FLOW: NonZeroUsize = MAX_UNCOMMITTED_THRESHOLD
+    .checked_mul(NonZeroUsize::new(2).unwrap())
+    .unwrap();
 
 /// Indexing threads shared by the writers of all the indexes, one per worker.
 /// A writer holds at least one while it lives, so they cap the writers alive at once.
@@ -137,7 +141,7 @@ impl IndexingThreads {
 struct Writer {
     writer: IndexWriter,
     // Handed to the reader on commit, which holds them until the documents are searchable.
-    uncommitted_docs_in_progress_guards: Vec<AsyncInProgress>,
+    uncommitted_docs_shipping_labels: Vec<ShippingLabel>,
 }
 
 impl Writer {
@@ -151,38 +155,46 @@ impl Writer {
             .map_err(|e| anyhow!("tantivy: failed to create writer: {e}"))?;
         Ok(Self {
             writer,
-            uncommitted_docs_in_progress_guards: Vec::new(),
+            uncommitted_docs_shipping_labels: Vec::new(),
         })
     }
 
     fn add_document(
         &mut self,
         doc: TantivyDocument,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) -> tantivy::Result<()> {
         self.writer.add_document(doc)?;
-        self.uncommitted_docs_in_progress_guards.push(in_progress);
+        self.uncommitted_docs_shipping_labels.push(shipping_label);
         Ok(())
     }
 
-    fn rm_document(&mut self, term: tantivy::Term, in_progress: AsyncInProgress) {
+    fn rm_document(&mut self, term: tantivy::Term, shipping_label: ShippingLabel) {
         self.writer.delete_term(term);
-        self.uncommitted_docs_in_progress_guards.push(in_progress);
+        self.uncommitted_docs_shipping_labels.push(shipping_label);
     }
 
     /// Commits the documents to the index and returns the commit opstamp with their in-progress
     /// guards.
-    fn commit(&mut self) -> tantivy::Result<(Opstamp, Vec<AsyncInProgress>)> {
+    fn commit(&mut self) -> tantivy::Result<(Opstamp, Vec<ShippingLabel>)> {
         let opstamp = self.writer.commit()?;
         Ok((
             opstamp,
-            mem::take(&mut self.uncommitted_docs_in_progress_guards),
+            mem::take(&mut self.uncommitted_docs_shipping_labels),
         ))
     }
 
     /// Waits for the merges of the writer and drops it.
-    fn finish(self) -> tantivy::Result<()> {
-        self.writer.wait_merging_threads()
+    fn finish(mut self) -> tantivy::Result<()> {
+        let result = self.writer.wait_merging_threads();
+        if result.is_ok() {
+            self.uncommitted_docs_shipping_labels
+                .drain(..)
+                .for_each(|shipping_label| {
+                    shipping_label.commit();
+                });
+        }
+        result
     }
 
     /// Whether the merge policy still has segments of the index to merge. Tantivy merges
@@ -198,14 +210,14 @@ impl Writer {
     }
 
     fn uncommitted_docs(&self) -> usize {
-        self.uncommitted_docs_in_progress_guards.len()
+        self.uncommitted_docs_shipping_labels.len()
     }
 }
 
 #[derive(Default)]
 struct ReloadState {
     // Committed documents by commit opstamp, held until a reload makes them searchable.
-    unsearchable_docs: BTreeMap<Opstamp, Vec<AsyncInProgress>>,
+    unsearchable_docs: BTreeMap<Opstamp, Vec<ShippingLabel>>,
     reloaded_opstamp: Opstamp,
     reload_failed: bool,
 }
@@ -242,9 +254,16 @@ impl ReaderInner {
             Ok(opstamp) => {
                 reload_state.reload_failed = false;
                 reload_state.reloaded_opstamp = opstamp;
-                reload_state
-                    .unsearchable_docs
-                    .retain(|committed, _| *committed > opstamp);
+                reload_state.unsearchable_docs.retain(|committed, guards| {
+                    if *committed > opstamp {
+                        true
+                    } else {
+                        guards.drain(..).for_each(|guard| {
+                            guard.commit();
+                        });
+                        false
+                    }
+                });
             }
             Err(err) => {
                 reload_state.reload_failed = true;
@@ -327,13 +346,15 @@ impl Reader {
     }
 
     /// Holds the guards until a reload makes its documents searchable.
-    fn drop_guards_when_searchable(&self, commit_opstamp: Opstamp, guards: Vec<AsyncInProgress>) {
+    fn drop_guards_when_searchable(&self, commit_opstamp: Opstamp, mut guards: Vec<ShippingLabel>) {
         let mut reload_state = self.inner.reload_state.lock().unwrap();
         // The watch callback of this commit may have reloaded before the guards got here.
         if commit_opstamp > reload_state.reloaded_opstamp {
             reload_state
                 .unsearchable_docs
                 .insert(commit_opstamp, guards);
+        } else {
+            guards.drain(..).for_each(|guard| guard.commit());
         }
     }
 }
@@ -433,12 +454,15 @@ impl Index {
                 if session.mutations.is_empty() {
                     return;
                 }
-                tokio::spawn(write_session(
-                    Arc::clone(self),
-                    key.clone(),
-                    worker.clone(),
-                    commit_threshold,
-                ));
+                tokio::spawn(
+                    write_session(
+                        Arc::clone(self),
+                        key.clone(),
+                        worker.clone(),
+                        commit_threshold,
+                    )
+                    .instrument(error_span!("tantivy-write-session", "{key}")),
+                );
             }
             _ => self.wake.notify_one(),
         }
@@ -476,11 +500,11 @@ fn add_document(
     writer: &mut Writer,
     schema: &Schema,
     primary_id: PrimaryId,
-    document: String,
-    in_progress: AsyncInProgress,
+    document: Arc<String>,
+    shipping_label: ShippingLabel,
 ) {
     let doc = create_doc(schema, primary_id, &document);
-    if let Err(err) = writer.add_document(doc, in_progress) {
+    if let Err(err) = writer.add_document(doc, shipping_label) {
         error!("tantivy: failed to add document {primary_id:?}: {err}");
     }
 }
@@ -494,21 +518,21 @@ fn remove_document(
     writer: &mut Writer,
     schema: &Schema,
     primary_id: PrimaryId,
-    in_progress: AsyncInProgress,
+    shipping_label: ShippingLabel,
 ) {
     let term = create_term(schema, primary_id);
-    writer.rm_document(term, in_progress);
+    writer.rm_document(term, shipping_label);
 }
 
 enum Mutation {
     Add {
         primary_id: PrimaryId,
-        document: String,
-        in_progress: AsyncInProgress,
+        document: Arc<String>,
+        shipping_label: ShippingLabel,
     },
     Remove {
         primary_id: PrimaryId,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     },
 }
 
@@ -518,12 +542,12 @@ fn apply(index: &Index, key: &IndexKey, writer: &mut Writer, mutations: Vec<Muta
             Mutation::Add {
                 primary_id,
                 document,
-                in_progress,
-            } => add_document(writer, &index.schema, primary_id, document, in_progress),
+                shipping_label,
+            } => add_document(writer, &index.schema, primary_id, document, shipping_label),
             Mutation::Remove {
                 primary_id,
-                in_progress,
-            } => remove_document(writer, &index.schema, primary_id, in_progress),
+                shipping_label,
+            } => remove_document(writer, &index.schema, primary_id, shipping_label),
         }
     }
     commit(index, key, writer);
@@ -652,19 +676,25 @@ fn spawn_mutations(
 ) -> mpsc::Sender<Mutation> {
     let capacity = perf::channel_size().into();
     let (tx, mut rx) = mpsc::channel(capacity);
-    tokio::spawn(async move {
-        let mut mutations = Vec::with_capacity(capacity);
-        while rx.recv_many(&mut mutations, capacity).await > 0 {
-            let pending = {
-                let mut session = index.session.lock().unwrap();
-                session.mutations.append(&mut mutations);
-                session.mutations.len()
-            };
-            if pending >= commit_threshold {
-                index.flush(&key, &worker, commit_threshold);
+    tokio::spawn(
+        {
+            let key = key.clone();
+            async move {
+                let mut mutations = Vec::with_capacity(capacity);
+                while rx.recv_many(&mut mutations, capacity).await > 0 {
+                    let pending = {
+                        let mut session = index.session.lock().unwrap();
+                        session.mutations.append(&mut mutations);
+                        session.mutations.len()
+                    };
+                    if pending >= commit_threshold {
+                        index.flush(&key, &worker, commit_threshold);
+                    }
+                }
             }
         }
-    });
+        .instrument(error_span!("tantivy-spawn-mutations", "{key}")),
+    );
     tx
 }
 
@@ -698,7 +728,7 @@ where
         worker: async_channel::Sender<Worker>,
         memory: mpsc::Sender<Memory>,
         commit_interval: Duration,
-        commit_threshold: usize,
+        commit_threshold: NonZeroUsize,
         new_index: F,
     ) -> Self {
         let allocate_rx = memory.subscribe_allocate().await;
@@ -709,7 +739,11 @@ where
             table,
             worker,
             commit_interval,
-            commit_threshold,
+            commit_threshold: commit_threshold.get().min(
+                MUTATIONS_IN_FLOW
+                    .midpoint(NonZeroUsize::new(1).unwrap())
+                    .get(),
+            ),
             indexes: BTreeMap::new(),
             allocate_rx,
             allocate_prev: Allocate::Can,
@@ -720,8 +754,8 @@ where
     pub(crate) async fn add_document(
         &mut self,
         primary_id: PrimaryId,
-        document: String,
-        mut in_progress: AsyncInProgress,
+        document: Arc<String>,
+        shipping_label: ShippingLabel,
     ) {
         if !self.can_allocate_memory() {
             return;
@@ -729,12 +763,11 @@ where
         let Some(mutations) = self.get_or_create_queue() else {
             return;
         };
-        in_progress.applied();
         _ = mutations
             .send(Mutation::Add {
                 primary_id,
                 document,
-                in_progress,
+                shipping_label,
             })
             .await;
     }
@@ -742,7 +775,7 @@ where
     pub(crate) async fn remove_document(
         &mut self,
         primary_id: PrimaryId,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) {
         let Some(mutations) = self.get_or_create_queue() else {
             return;
@@ -750,7 +783,7 @@ where
         _ = mutations
             .send(Mutation::Remove {
                 primary_id,
-                in_progress,
+                shipping_label,
             })
             .await;
     }
@@ -897,7 +930,7 @@ mod tests {
     use crate::table::MockTableSearch;
     use crate::worker;
 
-    const TEST_COMMIT_THRESHOLD: usize = 3;
+    const TEST_COMMIT_THRESHOLD: NonZeroUsize = NonZeroUsize::new(3).unwrap();
     const TEST_COMMIT_INTERVAL: Duration = Duration::from_millis(50);
 
     async fn make_indexes() -> Indexes<
@@ -958,7 +991,11 @@ mod tests {
 
         let (tx, rx) = mpsc::channel(1);
         indexes
-            .add_document(1.into(), "first".into(), AsyncInProgress::fullscan(tx))
+            .add_document(
+                1.into(),
+                Arc::new("first".into()),
+                ShippingLabel::empty().with_in_progress_guard(tx),
+            )
             .await;
         commit_until_searchable(&indexes, rx).await;
         let index = indexes.get(&key).unwrap();
@@ -969,7 +1006,11 @@ mod tests {
         // The next write gets a writer again.
         let (tx, rx) = mpsc::channel(1);
         indexes
-            .add_document(2.into(), "second".into(), AsyncInProgress::fullscan(tx))
+            .add_document(
+                2.into(),
+                Arc::new("second".into()),
+                ShippingLabel::empty().with_in_progress_guard(tx),
+            )
             .await;
         commit_until_searchable(&indexes, rx).await;
 
@@ -990,8 +1031,8 @@ mod tests {
             for primary in 0..=u64::MAX {
                 busy.add_document(
                     primary.into(),
-                    "text".into(),
-                    AsyncInProgress::fullscan(busy_tx.clone()),
+                    Arc::new("text".into()),
+                    ShippingLabel::empty().with_in_progress_guard(busy_tx.clone()),
                 )
                 .await;
             }
@@ -999,7 +1040,11 @@ mod tests {
         let (tx, rx) = mpsc::channel(1);
         let write_other = async {
             other
-                .add_document(0.into(), "text".into(), AsyncInProgress::fullscan(tx))
+                .add_document(
+                    0.into(),
+                    Arc::new("text".into()),
+                    ShippingLabel::empty().with_in_progress_guard(tx),
+                )
                 .await;
             commit_until_searchable(&other, rx).await;
         };
@@ -1024,12 +1069,12 @@ mod tests {
         for _ in 0..cap + 2 {
             let mut indexes = make_indexes().await;
             // Reaching the threshold starts the write of the index.
-            for primary in 0..TEST_COMMIT_THRESHOLD as u64 {
+            for primary in 0..TEST_COMMIT_THRESHOLD.get() as u64 {
                 indexes
                     .add_document(
                         primary.into(),
-                        "text".into(),
-                        AsyncInProgress::fullscan(tx.clone()),
+                        Arc::new("text".into()),
+                        ShippingLabel::empty().with_in_progress_guard(tx.clone()),
                     )
                     .await;
             }

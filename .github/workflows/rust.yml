@@ -54,14 +54,11 @@ jobs:
     - name: Print cargo-clippy version
       run: cargo clippy --version
 
-    - name: Run cargo-clippy checks
+    - name: Run cargo-clippy checks without dev-dependency features
+      run: cargo clippy --workspace -- -Dwarnings
+
+    - name: Run cargo-clippy checks with dev-dependency features
       run: cargo clippy --all-targets --workspace -- -Dwarnings
-
-    - name: Run cargo-clippy checks for test-hooks feature flag
-      run: cargo clippy --features slow-test-hooks --all-targets --workspace -- -Dwarnings
-
-    - name: Run cargo-clippy checks for in-progress feature flag
-      run: cargo clippy --features in-progress --all-targets --workspace -- -Dwarnings
 
   cargo-fmt:
     needs: ["rust-check-code-changes"]
@@ -110,7 +107,7 @@ jobs:
       # Fails crates/cosine-kernels' tests if its AVX2 kernel did not run.
       env:
         COSINE_KERNELS_EXPECTED: haswell
-      run: cargo test --features dev-tools,slow-test-hooks --verbose --all-targets --workspace --exclude vector-search-validator
+      run: cargo test --features dev-tools --verbose --all-targets --workspace --exclude vector-search-validator
 
   # The test job above runs on x86, so crates/cosine-kernels' tests of its
   # aarch64 kernels, the ones Vector Store runs on Graviton, would skip them.
@@ -142,29 +139,6 @@ jobs:
       env:
         COSINE_KERNELS_EXPECTED: neon,sve,neonfhm,sve2
       run: cargo test -p cosine-kernels --verbose -- --nocapture
-
-  cargo-test-in-progress:
-    needs: ["rust-check-code-changes"]
-    if: needs.rust-check-code-changes.outputs.code-changed == 'true'
-    runs-on: ubuntu-latest
-    env:
-      CARGO_PROFILE_DEV_OPT_LEVEL: 0
-    steps:
-    - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-      with:
-        persist-credentials: false
-
-    - name: Remove the preinstalled Rust toolchains
-      run: rustup toolchain list --quiet | xargs --no-run-if-empty rustup toolchain uninstall
-
-    - name: Setup rust toolchain
-      uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
-
-    - name: Print rustc version
-      run: rustc --version
-
-    - name: Run cargo-test-in-progress checks
-      run: cargo test --features dev-tools,slow-test-hooks,in-progress --verbose --all-targets --workspace --exclude vector-search-validator
 
   cargo-deny:
     needs: ["rust-check-code-changes"]
@@ -249,7 +223,7 @@ jobs:
         retention-days: 7
 
   rust-workflow-status:
-    needs: ["rust-check-code-changes", "cargo-clippy", "cargo-fmt", "cargo-test", "cargo-test-arm64", "cargo-test-in-progress", "cargo-deny", "cargo-machete", "cargo-sbom"]
+    needs: ["rust-check-code-changes", "cargo-clippy", "cargo-fmt", "cargo-test", "cargo-test-arm64", "cargo-deny", "cargo-machete", "cargo-sbom"]
     runs-on: ubuntu-latest
     if: always()
     steps:
@@ -281,11 +255,6 @@ jobs:
 
         if [[ "${{ needs.cargo-test-arm64.result }}" == "failure" ]]; then
           echo "cargo-test-arm64 job failed"
-          return_code=1
-        fi
-
-        if [[ "${{ needs.cargo-test-in-progress.result }}" == "failure" ]]; then
-          echo "cargo-test-in-progress job failed"
           return_code=1
         fi
 

@@ -29,7 +29,6 @@ use vector_store::DbIndexPartitioning;
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[tokio::test]
-#[cfg_attr(not(feature = "slow-test-hooks"), ignore = "requires slow-test-hooks")]
 async fn index_status_reports_build_progress_while_bootstrapping() {
     crate::enable_tracing();
     let (client, db, _keep) = setup().await;

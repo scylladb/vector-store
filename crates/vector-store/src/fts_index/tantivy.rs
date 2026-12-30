@@ -3,12 +3,38 @@
  * SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
  */
 
+use super::actor::FtsHighlightR;
+use super::actor::FtsIndex;
+use super::actor::FtsSearchR;
+use super::actor::FtsStats;
+use super::actor::FtsStatsR;
+use super::regex::check_regexes;
+use crate::Analyzer;
+use crate::IndexKey;
+use crate::Limit;
+use crate::Positions;
+use crate::QueryError;
+use crate::fts_index::factory::FtsIndexConfiguration;
+use crate::fts_index::factory::FtsIndexFactory;
+use crate::memory::Memory;
+use crate::perf;
+use crate::table::PrimaryId;
+use crate::table::Table;
+use crate::table::TableSearch;
+use crate::tantivy::COMMIT_INTERVAL;
+use crate::tantivy::Index;
+use crate::tantivy::Indexes;
+use crate::tantivy::MAX_UNCOMMITTED_THRESHOLD;
+use crate::tantivy::MUTATIONS_IN_FLOW;
+use crate::tantivy::build_schema;
+use crate::worker::Worker;
+use crate::worker::WorkerExt;
+use anyhow::anyhow;
+use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::RwLock;
 use std::time::Duration;
-
-use anyhow::anyhow;
 use tantivy::collector::TopDocs;
 use tantivy::query::QueryParser;
 use tantivy::query::QueryParserError;
@@ -28,35 +54,10 @@ use tantivy::tokenizer::TextAnalyzer;
 use tantivy::tokenizer::WhitespaceTokenizer;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
+use tracing::Instrument;
 use tracing::debug;
+use tracing::error_span;
 use tracing::warn;
-
-use crate::Analyzer;
-use crate::IndexKey;
-use crate::Limit;
-use crate::Positions;
-use crate::QueryError;
-use crate::fts_index::factory::FtsIndexConfiguration;
-use crate::fts_index::factory::FtsIndexFactory;
-use crate::memory::Memory;
-use crate::perf;
-use crate::table::PrimaryId;
-use crate::table::Table;
-use crate::table::TableSearch;
-use crate::tantivy::COMMIT_INTERVAL;
-use crate::tantivy::Index;
-use crate::tantivy::Indexes;
-use crate::tantivy::MAX_UNCOMMITTED_THRESHOLD;
-use crate::tantivy::build_schema;
-use crate::worker::Worker;
-use crate::worker::WorkerExt;
-
-use super::actor::FtsHighlightR;
-use super::actor::FtsIndex;
-use super::actor::FtsSearchR;
-use super::actor::FtsStats;
-use super::actor::FtsStatsR;
-use super::regex::check_regexes;
 
 pub(crate) struct TantivyIndexFactory {
     worker: async_channel::Sender<Worker>,
@@ -356,115 +357,123 @@ pub(crate) fn new(
     worker: async_channel::Sender<Worker>,
     memory: mpsc::Sender<Memory>,
     commit_interval: Duration,
-    commit_threshold: usize,
+    commit_threshold: NonZeroUsize,
 ) -> mpsc::Sender<FtsIndex> {
     let (tx, mut rx) = mpsc::channel::<FtsIndex>(perf::channel_size().into());
-    tokio::spawn(async move {
-        let key = index.key;
-        debug!("fts index actor starting for {key}");
-        let mut indexes = Indexes::new(
-            key.clone(),
-            Arc::clone(&table),
-            worker.clone(),
-            memory,
-            commit_interval,
-            commit_threshold,
-            move |key, worker| new_index(index.analyzer, index.positions, key, worker),
-        )
-        .await;
+    let key = index.key.clone();
+    tokio::spawn(
+        async move {
+            let key = index.key;
+            debug!("fts index actor starting for {key}");
+            let mut indexes = Indexes::new(
+                key.clone(),
+                Arc::clone(&table),
+                worker.clone(),
+                memory,
+                commit_interval,
+                commit_threshold,
+                move |key, worker| new_index(index.analyzer, index.positions, key, worker),
+            )
+            .await;
 
-        loop {
-            tokio::select! {
-                msg = rx.recv() => {
-                    let Some(msg) = msg else {
-                        break;
-                    };
-                    match msg {
-                        FtsIndex::AddDocument {
-                            primary_id,
-                            document,
-                            in_progress,
-                        } => {
-                            indexes.add_document(primary_id, document, in_progress).await;
-                        }
-                        FtsIndex::RemoveDocument {
-                            primary_id,
-                            in_progress,
-                        } => {
-                            indexes.remove_document(primary_id, in_progress).await;
-                        }
-                        FtsIndex::Count { tx, index_key, .. } => {
-                            _ = tx.send(Ok(indexes.count(&index_key)));
-                        }
-                        FtsIndex::Search {
-                            index_key,
-                            query,
-                            limit,
-                            tx,
-                        } => {
-                            let Some(index) = indexes.get(&index_key) else {
-                                _ = tx.send(Ok((vec![], vec![])));
-                                continue;
-                            };
-                            let table = Arc::clone(&table);
-                            worker
-                                .spawn_blocking(move || {
-                                    let result = handle_search(
-                                        &index,
-                                        table.as_ref(),
-                                        &index_key,
-                                        &query,
-                                        limit,
-                                    );
-                                    _ = tx.send(result);
-                                })
-                                .await;
-                        }
-                        FtsIndex::Highlight {
-                            index_key,
-                            query,
-                            documents,
-                            tx,
-                        } => {
-                            let Some(index) = indexes.get(&index_key) else {
-                                _ = tx.send(Err(anyhow!("fts: missing index {index_key}")));
-                                continue;
-                            };
-                            tokio::spawn(highlight_documents(
-                                index,
+            loop {
+                tokio::select! {
+                    msg = rx.recv() => {
+                        let Some(msg) = msg else {
+                            break;
+                        };
+                        match msg {
+                            FtsIndex::MutationsInFlow { tx } => {
+                                _ = tx.send(Ok(MUTATIONS_IN_FLOW));
+                            }
+                            FtsIndex::AddDocument {
+                                primary_id,
+                                document,
+                                shipping_label,
+                            } => {
+                                indexes.add_document(primary_id, document, shipping_label).await;
+                            }
+                            FtsIndex::RemoveDocument {
+                                primary_id,
+                                shipping_label,
+                            } => {
+                                indexes.remove_document(primary_id, shipping_label).await;
+                            }
+                            FtsIndex::Count { tx, index_key, .. } => {
+                                _ = tx.send(Ok(indexes.count(&index_key)));
+                            }
+                            FtsIndex::Search {
+                                index_key,
+                                query,
+                                limit,
+                                tx,
+                            } => {
+                                let Some(index) = indexes.get(&index_key) else {
+                                    _ = tx.send(Ok((vec![], vec![])));
+                                    continue;
+                                };
+                                let table = Arc::clone(&table);
+                                worker
+                                    .spawn_blocking(move || {
+                                        let result = handle_search(
+                                            &index,
+                                            table.as_ref(),
+                                            &index_key,
+                                            &query,
+                                            limit,
+                                        );
+                                        _ = tx.send(result);
+                                    })
+                                    .await;
+                            }
+                            FtsIndex::Highlight {
+                                index_key,
                                 query,
                                 documents,
                                 tx,
-                                worker.clone(),
-                            ));
-                        }
-                        FtsIndex::Stats { index_key, tx } => {
-                            let Some(index) = indexes.get(&index_key) else {
-                                _ = tx.send(Ok(FtsStats::default()));
-                                continue;
-                            };
-                            worker
-                                .spawn_blocking(move || {
-                                    let result = handle_stats(&index);
-                                    _ = tx.send(result);
-                                })
-                                .await;
+                            } => {
+                                let Some(index) = indexes.get(&index_key) else {
+                                    _ = tx.send(Err(anyhow!("fts: missing index {index_key}")));
+                                    continue;
+                                };
+                                tokio::spawn(highlight_documents(
+                                    index,
+                                    query,
+                                    documents,
+                                    tx,
+                                    worker.clone(),
+                                ));
+                            }
+                            FtsIndex::Stats { index_key, tx } => {
+                                let Some(index) = indexes.get(&index_key) else {
+                                    _ = tx.send(Ok(FtsStats::default()));
+                                    continue;
+                                };
+                                worker
+                                    .spawn_blocking(move || {
+                                        let result = handle_stats(&index);
+                                        _ = tx.send(result);
+                                    })
+                                    .await;
+                            }
+                            FtsIndex::Commit => indexes.commit_or_reload(),
                         }
                     }
+                    _ = indexes.commit_interval_tick() => indexes.commit_or_reload(),
                 }
-                _ = indexes.commit_interval_tick() => indexes.commit_or_reload(),
             }
+            debug!("fts index actor finished for {key}");
         }
-        debug!("fts index actor finished for {key}");
-    });
+        .instrument(error_span!("fts-index-tantivy", "{key}")),
+    );
     tx
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::AsyncInProgress;
     use crate::PrimaryKey;
+    use crate::ShippingLabel;
     use crate::memory::Allocate;
     use crate::table::MockTableSearch;
     use crate::tantivy::test_support::make_index_key;
@@ -478,7 +487,7 @@ mod tests {
     use super::super::actor::FtsIndexExt;
 
     const TEST_COMMIT_INTERVAL: Duration = Duration::from_millis(50);
-    const TEST_COMMIT_THRESHOLD: usize = 3;
+    const TEST_COMMIT_THRESHOLD: NonZeroUsize = NonZeroUsize::new(3).unwrap();
 
     fn make_configuration() -> FtsIndexConfiguration {
         FtsIndexConfiguration {
@@ -517,8 +526,8 @@ mod tests {
         sender
             .add_document(
                 primary.into(),
-                content.into(),
-                AsyncInProgress::fullscan(tx),
+                Arc::new(content.into()),
+                ShippingLabel::empty().with_in_progress_guard(tx),
             )
             .await
             .unwrap();
@@ -528,7 +537,10 @@ mod tests {
     async fn rm_doc(sender: &mpsc::Sender<FtsIndex>, primary: u64) {
         let (tx, mut rx) = mpsc::channel(1);
         sender
-            .remove_document(primary.into(), AsyncInProgress::fullscan(tx))
+            .remove_document(
+                primary.into(),
+                ShippingLabel::empty().with_in_progress_guard(tx),
+            )
             .await
             .unwrap();
         rx.recv().await;
@@ -551,13 +563,13 @@ mod tests {
     async fn add_committed_segment(sender: &mpsc::Sender<FtsIndex>, segment: u64) {
         let (tx, mut rx) = mpsc::channel(1);
         // Reaching the commit threshold forces a commit, and each commit adds a new segment.
-        let docs_per_segment = TEST_COMMIT_THRESHOLD as u64;
+        let docs_per_segment = TEST_COMMIT_THRESHOLD.get() as u64;
         for doc in 0..docs_per_segment {
             sender
                 .add_document(
                     (segment * docs_per_segment + doc).into(),
-                    format!("segment {segment} document {doc} body text"),
-                    AsyncInProgress::fullscan(tx.clone()),
+                    Arc::new(format!("segment {segment} document {doc} body text")),
+                    ShippingLabel::empty().with_in_progress_guard(tx.clone()),
                 )
                 .await
                 .unwrap();
@@ -774,12 +786,12 @@ mod tests {
         );
         let (tx, mut rx) = mpsc::channel(1);
 
-        for primary in 1..=TEST_COMMIT_THRESHOLD as u64 {
+        for primary in 1..=TEST_COMMIT_THRESHOLD.get() as u64 {
             sender
                 .add_document(
                     primary.into(),
-                    "content".into(),
-                    AsyncInProgress::fullscan(tx.clone()),
+                    Arc::new("content".into()),
+                    ShippingLabel::empty().with_in_progress_guard(tx.clone()),
                 )
                 .await
                 .unwrap();
@@ -792,7 +804,7 @@ mod tests {
         rx.recv().await;
         let count = sender.count(make_index_key()).await.unwrap();
 
-        assert_eq!(count, TEST_COMMIT_THRESHOLD);
+        assert_eq!(count, TEST_COMMIT_THRESHOLD.get());
     }
 
     async fn try_highlight(

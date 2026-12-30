@@ -4,12 +4,12 @@
  */
 
 mod alternator;
-mod async_in_progress;
 mod config_manager;
 mod cql_types;
 mod db;
 mod db_cdc;
 mod db_driver;
+mod db_fetch;
 mod db_index;
 mod db_value;
 mod distance;
@@ -34,6 +34,7 @@ mod partition_key;
 mod pattern_index;
 mod perf;
 mod primary_key;
+mod shipping_label;
 mod similarity;
 mod table;
 mod tantivy;
@@ -44,7 +45,6 @@ mod vector;
 mod vs_index;
 mod worker;
 
-use crate::async_in_progress::AsyncInProgress;
 pub use crate::config_manager::ConfigManager;
 pub use crate::config_manager::ConfigReceivers;
 pub use crate::config_manager::HttpServerConfig;
@@ -67,6 +67,7 @@ use crate::nonempty::NonemptyBox;
 pub use crate::nonempty::NonemptyIteratorExt;
 pub use crate::partition_key::PartitionKey;
 pub use crate::primary_key::PrimaryKey;
+use crate::shipping_label::ShippingLabel;
 pub use crate::similarity::SimilarityScore;
 pub use crate::table::PartitionId;
 pub use crate::table::PrimaryId;
@@ -660,14 +661,13 @@ impl FromStr for CaseSensitive {
 
 impl CaseSensitive {
     /// Returns `text` lowercased when letter case is not distinguished, and as it is otherwise.
-    pub(crate) fn fold(self, mut text: String) -> String {
+    pub(crate) fn fold(self, text: &str) -> String {
         // Lowercases as tantivy's LowerCaser does. Unlike str::to_lowercase, it maps each character
         // on its own, so a final 'Σ' becomes 'σ' as elsewhere and 'ΑΣ%' matches 'ασα'.
         if self.0 {
-            text
+            text.to_string()
         } else if text.is_ascii() {
-            text.make_ascii_lowercase();
-            text
+            text.to_ascii_lowercase()
         } else {
             text.chars().flat_map(char::to_lowercase).collect()
         }
@@ -975,6 +975,15 @@ enum DbIndexedOperation {
     Delete(Timestamp),
 }
 
+impl DbIndexedOperation {
+    fn timestamp(&self) -> Timestamp {
+        match self {
+            Self::Upsert(values) => values.first().timestamp(),
+            Self::Delete(timestamp) => *timestamp,
+        }
+    }
+}
+
 /// A row read from a CDC row or full scan, containing the primary key and the operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DbIndexedRow {
@@ -1039,6 +1048,7 @@ pub async fn run(
         internals.clone(),
         config_rx,
         db_driver,
+        memory.clone(),
         Arc::clone(&metrics),
     )
     .await?;
@@ -1047,7 +1057,7 @@ pub async fn run(
     let indexes = Arc::new(RwLock::new(Indexes::new()));
     let fts_index_factory =
         fts_index::new_fts_index_factory_tantivy(worker.clone(), memory.clone());
-    let pattern_index_factory = pattern_index::new_factory_tantivy(worker, memory);
+    let pattern_index_factory = pattern_index::new_factory_tantivy(worker, memory.clone());
     let engine = engine::new(
         db_actor,
         engine::IndexFactories {
@@ -1059,6 +1069,7 @@ pub async fn run(
         metrics.clone(),
         Arc::clone(&indexes),
         config_receivers.config,
+        memory,
     )
     .await?;
     metrics::spawn_refresh(Arc::clone(&metrics), engine.downgrade());

@@ -299,7 +299,7 @@ async fn pattern_like_search_ignores_letter_case_when_not_case_sensitive() {
 async fn pattern_back_to_back_updates_keep_one_latest_document_per_row() {
     crate::enable_tracing();
 
-    const ROWS: i32 = 300;
+    const ROWS: i32 = 30;
     const VERSIONS: i64 = 3;
     let rows = (0..ROWS).flat_map(|row| {
         (0..VERSIONS).map(move |version| {

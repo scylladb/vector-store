@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
  */
 
-use crate::AsyncInProgress;
 use crate::Config;
 use crate::DbDriver;
 use crate::DbIndexedRow;
@@ -11,11 +10,13 @@ use crate::IndexMetadata;
 use crate::IndexName;
 use crate::KeyspaceName;
 use crate::Metrics;
+use crate::ShippingLabel;
 use crate::db_cdc::READER_FINE;
 use crate::db_cdc::READER_WIDE;
 use crate::db_cdc::checkpoint_saver::MetricsCheckpointSaver;
 use crate::db_cdc::consumer::CdcConsumerFactory;
 use crate::db_driver::CdcLogReaderConfig;
+use crate::db_fetch::DbFetch;
 use crate::db_index::DbIndexSession;
 use crate::internals::Internals;
 use crate::internals::InternalsExt;
@@ -28,7 +29,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::SystemTime;
 use tokio::sync::Notify;
-use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio::time;
@@ -113,8 +113,8 @@ pub(crate) fn new<T: DbDriver>(
     metadata: IndexMetadata,
     internals: mpsc::Sender<Internals>,
     metrics: Arc<Metrics>,
-    tx_embeddings: mpsc::Sender<(DbIndexedRow, AsyncInProgress)>,
-    semaphore: Arc<Semaphore>,
+    tx_embeddings: mpsc::Sender<(DbIndexedRow, ShippingLabel)>,
+    db_fetch: mpsc::Sender<DbFetch>,
     config: CdcReaderConfig,
 ) -> mpsc::Sender<DbCdc> {
     let (tx, mut rx) = mpsc::channel::<DbCdc>(perf::channel_size().into());
@@ -130,7 +130,7 @@ pub(crate) fn new<T: DbDriver>(
         Arc::clone(&metrics),
         metadata.keyspace_name.clone(),
         metadata.index_name.clone(),
-        semaphore,
+        db_fetch,
     );
     let name = reader.name;
     let actor_key = metadata.key();
@@ -183,7 +183,8 @@ pub(crate) fn new<T: DbDriver>(
                         };
                         reader.restart_after_backoff(
                             session, &config_rx, &metadata,
-                            &tx_embeddings, &internals,
+                            &tx_embeddings,
+                            &internals,
                         ).await;
                     }
                 }
@@ -211,13 +212,13 @@ struct CdcReaderState<T: DbDriver> {
     handler_task: Option<tokio::task::JoinHandle<Duration>>,
     shutdown_notify: Arc<Notify>,
     error_notify: Arc<Notify>,
-    semaphore: Arc<Semaphore>,
     start: Duration,
     name: &'static str,
     params_fn: fn(&Config) -> CdcReaderParams,
     metrics: Arc<Metrics>,
     keyspace: KeyspaceName,
     index_name: IndexName,
+    db_fetch: mpsc::Sender<DbFetch>,
 }
 
 impl<T: DbDriver> CdcReaderState<T> {
@@ -228,7 +229,7 @@ impl<T: DbDriver> CdcReaderState<T> {
         metrics: Arc<Metrics>,
         keyspace: KeyspaceName,
         index_name: IndexName,
-        semaphore: Arc<Semaphore>,
+        db_fetch: mpsc::Sender<DbFetch>,
     ) -> Self {
         let state = Self {
             db_driver,
@@ -236,13 +237,13 @@ impl<T: DbDriver> CdcReaderState<T> {
             handler_task: None,
             shutdown_notify: Arc::new(Notify::new()),
             error_notify: Arc::new(Notify::new()),
-            semaphore,
             start: cdc_now(),
             name,
             params_fn,
             metrics,
             keyspace,
             index_name,
+            db_fetch,
         };
         state.set_reader_metric_down();
         state
@@ -293,7 +294,7 @@ impl<T: DbDriver> CdcReaderState<T> {
         params: CdcReaderParams,
         session: &T::Session,
         metadata: &IndexMetadata,
-        tx_embeddings: &mpsc::Sender<(DbIndexedRow, AsyncInProgress)>,
+        tx_embeddings: &mpsc::Sender<(DbIndexedRow, ShippingLabel)>,
         internals: &mpsc::Sender<Internals>,
     ) {
         self.stop().await;
@@ -306,7 +307,7 @@ impl<T: DbDriver> CdcReaderState<T> {
             session.clone(),
             metadata.clone(),
             tx_embeddings.clone(),
-            Arc::clone(&self.semaphore),
+            self.db_fetch.clone(),
             Arc::clone(&self.metrics),
             self.name,
         )
@@ -348,7 +349,7 @@ impl<T: DbDriver> CdcReaderState<T> {
         session: Option<T::Session>,
         config_rx: &watch::Receiver<Arc<Config>>,
         metadata: &IndexMetadata,
-        tx_embeddings: &mpsc::Sender<(DbIndexedRow, AsyncInProgress)>,
+        tx_embeddings: &mpsc::Sender<(DbIndexedRow, ShippingLabel)>,
         internals: &mpsc::Sender<Internals>,
     ) {
         match session {
@@ -384,7 +385,7 @@ impl<T: DbDriver> CdcReaderState<T> {
         session: Option<T::Session>,
         config_rx: &watch::Receiver<Arc<Config>>,
         metadata: &IndexMetadata,
-        tx_embeddings: &mpsc::Sender<(DbIndexedRow, AsyncInProgress)>,
+        tx_embeddings: &mpsc::Sender<(DbIndexedRow, ShippingLabel)>,
         internals: &mpsc::Sender<Internals>,
     ) {
         if let Some(session) = session {
@@ -451,8 +452,8 @@ async fn create_cdc_reader<T: DbDriver>(
     db_driver: T,
     session: T::Session,
     metadata: IndexMetadata,
-    tx_embeddings: mpsc::Sender<(DbIndexedRow, AsyncInProgress)>,
-    semaphore: Arc<Semaphore>,
+    tx_embeddings: mpsc::Sender<(DbIndexedRow, ShippingLabel)>,
+    db_fetch: mpsc::Sender<DbFetch>,
     metrics: Arc<Metrics>,
     reader_name: &str,
 ) -> anyhow::Result<(
@@ -461,11 +462,10 @@ async fn create_cdc_reader<T: DbDriver>(
 )> {
     let consumer_factory = CdcConsumerFactory::new(
         db_driver.clone(),
-        session.clone(),
         &metadata,
         Arc::clone(&metrics),
         tx_embeddings,
-        semaphore,
+        db_fetch,
     )
     .await?;
 
@@ -547,7 +547,7 @@ fn spawn_handler_task(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db_driver::tests::UnimplementedDbDriver;
+    use crate::db_driver::tests::MockDbDriver;
     use prometheus::Encoder;
     use prometheus::TextEncoder;
 
@@ -560,6 +560,7 @@ mod tests {
     }
 
     fn new_state<T: DbDriver>(db_driver: T, metrics: Arc<Metrics>) -> CdcReaderState<T> {
+        let (tx, _rx) = mpsc::channel(1);
         CdcReaderState::new(
             db_driver,
             READER_WIDE,
@@ -567,7 +568,7 @@ mod tests {
             metrics,
             "ks".into(),
             "idx".into(),
-            Semaphore::new(1).into(),
+            tx,
         )
     }
 
@@ -576,7 +577,7 @@ mod tests {
         let metrics = Arc::new(Metrics::new());
 
         // The gauge must be present immediately, even for a reader that never starts.
-        let _state = new_state(UnimplementedDbDriver, Arc::clone(&metrics));
+        let _state = new_state(MockDbDriver, Arc::clone(&metrics));
 
         let output = metric_families_text(&metrics);
         assert!(
@@ -588,7 +589,7 @@ mod tests {
     #[tokio::test]
     async fn stop_on_freshly_created_state_sets_reader_up_to_zero() {
         let metrics = Arc::new(Metrics::new());
-        let mut state = new_state(UnimplementedDbDriver, Arc::clone(&metrics));
+        let mut state = new_state(MockDbDriver, Arc::clone(&metrics));
 
         // Never started: `stop()` should be a no-op but must still report the reader as down.
         state.stop().await;

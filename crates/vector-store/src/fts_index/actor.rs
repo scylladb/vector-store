@@ -3,12 +3,14 @@
  * SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
  */
 
-use crate::AsyncInProgress;
 use crate::IndexKey;
 use crate::Limit;
 use crate::PrimaryKey;
+use crate::ShippingLabel;
 use crate::table::PrimaryId;
 use crate::vs_index::CountR;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
@@ -26,14 +28,17 @@ pub(crate) struct FtsStats {
 pub(crate) type FtsStatsR = anyhow::Result<FtsStats>;
 
 pub(crate) enum FtsIndex {
+    MutationsInFlow {
+        tx: oneshot::Sender<anyhow::Result<NonZeroUsize>>,
+    },
     AddDocument {
         primary_id: PrimaryId,
-        document: String,
-        in_progress: AsyncInProgress,
+        document: Arc<String>,
+        shipping_label: ShippingLabel,
     },
     RemoveDocument {
         primary_id: PrimaryId,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     },
     Count {
         index_key: IndexKey,
@@ -55,19 +60,21 @@ pub(crate) enum FtsIndex {
         index_key: IndexKey,
         tx: oneshot::Sender<FtsStatsR>,
     },
+    Commit,
 }
 
 pub(crate) trait FtsIndexExt {
+    async fn mutations_in_flow(&self) -> anyhow::Result<NonZeroUsize>;
     async fn add_document(
         &self,
         primary_id: PrimaryId,
-        document: String,
-        in_progress: AsyncInProgress,
+        document: Arc<String>,
+        shipping_label: ShippingLabel,
     ) -> anyhow::Result<()>;
     async fn remove_document(
         &self,
         primary_id: PrimaryId,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) -> anyhow::Result<()>;
     async fn count(&self, index_key: IndexKey) -> CountR;
     async fn search(&self, index_key: IndexKey, query: String, limit: Limit) -> FtsSearchR;
@@ -78,20 +85,27 @@ pub(crate) trait FtsIndexExt {
         documents: mpsc::Receiver<String>,
     ) -> FtsHighlightR;
     async fn stats(&self, index_key: IndexKey) -> FtsStatsR;
+    async fn commit(&self);
 }
 
 impl FtsIndexExt for mpsc::Sender<FtsIndex> {
+    async fn mutations_in_flow(&self) -> anyhow::Result<NonZeroUsize> {
+        let (tx, rx) = oneshot::channel();
+        self.send(FtsIndex::MutationsInFlow { tx }).await?;
+        rx.await?
+    }
+
     async fn add_document(
         &self,
         primary_id: PrimaryId,
-        document: String,
-        in_progress: AsyncInProgress,
+        document: Arc<String>,
+        shipping_label: ShippingLabel,
     ) -> anyhow::Result<()> {
         Ok(self
             .send(FtsIndex::AddDocument {
                 primary_id,
                 document,
-                in_progress,
+                shipping_label,
             })
             .await?)
     }
@@ -99,12 +113,12 @@ impl FtsIndexExt for mpsc::Sender<FtsIndex> {
     async fn remove_document(
         &self,
         primary_id: PrimaryId,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) -> anyhow::Result<()> {
         Ok(self
             .send(FtsIndex::RemoveDocument {
                 primary_id,
-                in_progress,
+                shipping_label,
             })
             .await?)
     }
@@ -148,5 +162,9 @@ impl FtsIndexExt for mpsc::Sender<FtsIndex> {
         let (tx, rx) = oneshot::channel();
         self.send(FtsIndex::Stats { index_key, tx }).await?;
         rx.await?
+    }
+
+    async fn commit(&self) {
+        _ = self.send(FtsIndex::Commit).await;
     }
 }

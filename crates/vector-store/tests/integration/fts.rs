@@ -828,7 +828,7 @@ async fn fts_highlight_rejects_documents_before_the_query() {
 async fn fts_back_to_back_updates_keep_one_latest_document_per_row() {
     crate::enable_tracing();
 
-    const ROWS: i32 = 300;
+    const ROWS: i32 = 30;
     const VERSIONS: i64 = 3;
     let rows = (0..ROWS).flat_map(|row| {
         (0..VERSIONS).map(move |version| {

@@ -19,6 +19,7 @@ use crate::memory::Allocate;
 use crate::memory::Memory;
 use crate::memory::MemoryExt;
 use crate::perf;
+use crate::shipping_label::ShippingLabel;
 use crate::table::IndexId;
 use crate::table::PartitionId;
 use crate::table::PrimaryId;
@@ -35,6 +36,7 @@ use crate::vs_index::validator;
 use crate::worker::Worker;
 use crate::worker::WorkerExt;
 use anyhow::anyhow;
+use anyhow::bail;
 use scylla::value::CqlValue;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -310,12 +312,16 @@ struct Simulator {
     keys: RwLock<BTreeSet<PrimaryId>>,
     capacity: AtomicUsize,
     notify: Arc<Notify>,
+    failed_attempts_period: usize,
+    adds: AtomicUsize,
+    removes: AtomicUsize,
 }
 
 impl Simulator {
     const SEARCH_IDX: usize = 0;
     const ADD_REMOVE_IDX: usize = 1;
     const RESERVE_IDX: usize = 2;
+    const FAILED_ATTEMPTS_PERIOD_IDX: usize = 3;
 
     fn new(
         config: Arc<Config>,
@@ -330,6 +336,9 @@ impl Simulator {
             keys: RwLock::new(BTreeSet::new()),
             capacity: AtomicUsize::new(0),
             notify: Arc::new(Notify::new()),
+            failed_attempts_period: 0,
+            adds: AtomicUsize::new(0),
+            removes: AtomicUsize::new(0),
         };
         sim.update(config);
         let notify = Arc::clone(&sim.notify);
@@ -377,6 +386,12 @@ impl Simulator {
             .as_ref()
             .and_then(|vec| vec.get(Self::RESERVE_IDX))
             .unwrap_or(&Duration::ZERO);
+        self.failed_attempts_period = config
+            .usearch_simulator
+            .as_ref()
+            .and_then(|vec| vec.get(Self::FAILED_ATTEMPTS_PERIOD_IDX))
+            .unwrap_or(&Duration::ZERO)
+            .as_secs() as usize;
         info!(
             "usearch simulator config updated: search = {:?}, add_remove = {:?}, reserve = {:?}",
             self.search, self.add_remove, self.reserve
@@ -427,9 +442,19 @@ impl UsearchIndex for RwLock<Simulator> {
         let start = Instant::now();
 
         let sim = self.read().unwrap();
+
+        if sim.failed_attempts_period != 0 {
+            let adds = sim.adds.fetch_add(1, Ordering::Relaxed);
+            if adds.is_multiple_of(sim.failed_attempts_period) {
+                sim.wait_add_remove(start);
+                bail!("simulated add fail");
+            }
+        }
+
         sim.keys.write().unwrap().insert(row_id);
 
         sim.wait_add_remove(start);
+
         Ok(())
     }
 
@@ -438,6 +463,15 @@ impl UsearchIndex for RwLock<Simulator> {
         let start = Instant::now();
 
         let sim = self.read().unwrap();
+
+        if sim.failed_attempts_period != 0 {
+            let removes = sim.removes.fetch_add(1, Ordering::Relaxed);
+            if removes.is_multiple_of(sim.failed_attempts_period) {
+                sim.wait_add_remove(start);
+                bail!("simulated remove fail");
+            }
+        }
+
         let removed = sim.keys.write().unwrap().remove(&row_id);
 
         sim.wait_add_remove(start);
@@ -594,7 +628,8 @@ mod operation {
                 Message::Modify(VsIndexModify::RemovePartition { .. }) => todo!(),
                 Message::Search(VsIndexSearch::Ann { .. })
                 | Message::Search(VsIndexSearch::FilteredAnn { .. }) => Mode::Search,
-                Message::Search(VsIndexSearch::Count { .. }) => unreachable!(),
+                Message::Modify(VsIndexModify::MutationsInFlow { .. })
+                | Message::Search(VsIndexSearch::Count { .. }) => unreachable!(),
             }
         }
     }
@@ -834,6 +869,11 @@ where
     T: TableSearch + Send + Sync + 'static,
 {
     match msg {
+        Message::Modify(VsIndexModify::MutationsInFlow { tx }) => {
+            _ = tx.send(Ok(perf::rows_in_flow()));
+            None
+        }
+
         Message::Modify(VsIndexModify::AddVector { partition_id, .. }) => {
             let index_id = partition_id.index_id();
             if let Some(partition) = partitions.get(&partition_id) {
@@ -964,10 +1004,17 @@ where
 
         Message::Modify(VsIndexModify::RemoveVector { partition_id, .. }) => {
             let index_id = partition_id.index_id();
-            states
-                .get_mut(&index_id)
-                .zip(partitions.get(&partition_id))
-                .map(|(state, partition)| (state, Arc::clone(partition), msg))
+            let state_partition = states.get_mut(&index_id).zip(partitions.get(&partition_id));
+            if let Some((state, partition)) = state_partition {
+                Some((state, Arc::clone(partition), msg))
+            } else {
+                let Message::Modify(VsIndexModify::RemoveVector { shipping_label, .. }) = msg
+                else {
+                    unreachable!();
+                };
+                shipping_label.commit();
+                None
+            }
         }
 
         Message::Modify(VsIndexModify::RemovePartition { partition_id }) => {
@@ -1033,9 +1080,15 @@ fn process<I, T>(
         Message::Modify(VsIndexModify::AddVector {
             primary_id,
             embedding,
-            in_progress: _in_progress,
+            shipping_label,
             ..
-        }) => add(partition, primary_id, &embedding, &size),
+        }) => match validator::embedding_dimensions(&embedding, dimensions) {
+            Ok(()) => add(partition, primary_id, &embedding, &size, shipping_label),
+            Err(err) => {
+                warn!("process: unable to add vector: {err}");
+                shipping_label.commit();
+            }
+        },
 
         Message::Search(VsIndexSearch::Ann {
             embedding,
@@ -1074,11 +1127,12 @@ fn process<I, T>(
 
         Message::Modify(VsIndexModify::RemoveVector {
             primary_id,
-            in_progress: _in_progress,
+            shipping_label,
             ..
-        }) => remove(partition, primary_id, &size),
+        }) => remove(partition, primary_id, &size, shipping_label),
 
-        Message::Modify(VsIndexModify::RemovePartition { .. }) => unreachable!(),
+        Message::Modify(VsIndexModify::MutationsInFlow { .. })
+        | Message::Modify(VsIndexModify::RemovePartition { .. }) => unreachable!(),
     }
 }
 
@@ -1103,6 +1157,7 @@ fn add<I>(
     primary_id: PrimaryId,
     embedding: &Vector,
     size: &AtomicUsize,
+    shipping_label: ShippingLabel,
 ) where
     I: UsearchIndex + Send + Sync + 'static,
 {
@@ -1111,20 +1166,26 @@ fn add<I>(
     } else {
         partition.size.fetch_add(1, Ordering::Relaxed);
         size.fetch_add(1, Ordering::Relaxed);
+        shipping_label.commit();
     }
 }
 
 #[hotpath::measure]
-fn remove<I>(partition: &PartitionState<I>, row_id: PrimaryId, size: &AtomicUsize)
-where
+fn remove<I>(
+    partition: &PartitionState<I>,
+    row_id: PrimaryId,
+    size: &AtomicUsize,
+    shipping_label: ShippingLabel,
+) where
     I: UsearchIndex + Send + Sync + 'static,
 {
     match partition.idx.remove(row_id) {
         Err(err) => warn!("remove: unable to remove embeddings: {err}"),
-        Ok(false) => {}
+        Ok(false) => shipping_label.commit(),
         Ok(true) => {
             size.fetch_sub(1, Ordering::Relaxed);
             partition.size.fetch_sub(1, Ordering::Relaxed);
+            shipping_label.commit();
         }
     }
 }
@@ -1343,9 +1404,9 @@ fn f32_to_b1x8(f32_vec: &[f32]) -> Vec<b1x8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::AsyncInProgress;
     use crate::Config;
     use crate::IndexKey;
+    use crate::ShippingLabel;
     use crate::memory;
     use crate::table::IndexIdGenerator;
     use crate::table::MockTableSearch;
@@ -1380,8 +1441,8 @@ mod tests {
                         .add_vector(
                             partition_id,
                             id.into(),
-                            vec![0.0f32; dimensions.get()].into(),
-                            AsyncInProgress::none(),
+                            Arc::new(vec![0.0f32; dimensions.get()].into()),
+                            ShippingLabel::empty(),
                         )
                         .await
                         .unwrap();
@@ -1461,8 +1522,8 @@ mod tests {
             .add_vector(
                 partition_id,
                 1.into(),
-                vec![1., 1., 1.].into(),
-                AsyncInProgress::none(),
+                Arc::new(vec![1., 1., 1.].into()),
+                ShippingLabel::empty(),
             )
             .await
             .unwrap();
@@ -1470,8 +1531,8 @@ mod tests {
             .add_vector(
                 partition_id,
                 2.into(),
-                vec![2., -2., 2.].into(),
-                AsyncInProgress::none(),
+                Arc::new(vec![2., -2., 2.].into()),
+                ShippingLabel::empty(),
             )
             .await
             .unwrap();
@@ -1479,8 +1540,8 @@ mod tests {
             .add_vector(
                 partition_id,
                 3.into(),
-                vec![3., 3., 3.].into(),
-                AsyncInProgress::none(),
+                Arc::new(vec![3., 3., 3.].into()),
+                ShippingLabel::empty(),
             )
             .await
             .unwrap();
@@ -1524,7 +1585,7 @@ mod tests {
         assert_eq!(primary_keys.first().unwrap(), &[CqlValue::Int(2)].into());
 
         modify
-            .remove_vector(partition_id, 3.into(), AsyncInProgress::none())
+            .remove_vector(partition_id, 3.into(), ShippingLabel::empty())
             .await
             .unwrap();
         wait_for_count(&search, index_key.clone(), 2).await.unwrap();
@@ -1532,8 +1593,8 @@ mod tests {
             .add_vector(
                 partition_id,
                 3.into(),
-                vec![2.1, -2.1, 2.1].into(),
-                AsyncInProgress::none(),
+                Arc::new(vec![2.1, -2.1, 2.1].into()),
+                ShippingLabel::empty(),
             )
             .await
             .unwrap();
@@ -1569,7 +1630,7 @@ mod tests {
         .unwrap();
 
         modify
-            .remove_vector(partition_id, 3.into(), AsyncInProgress::none())
+            .remove_vector(partition_id, 3.into(), ShippingLabel::empty())
             .await
             .unwrap();
 
@@ -1624,8 +1685,8 @@ mod tests {
             .add_vector(
                 partition_id,
                 1.into(),
-                vector.clone().into(),
-                AsyncInProgress::none(),
+                Arc::new(vector.clone().into()),
+                ShippingLabel::empty(),
             )
             .await
             .unwrap();
@@ -1818,8 +1879,8 @@ mod tests {
             .add_vector(
                 partition_id,
                 1.into(),
-                vec![1., 1., 1.].into(),
-                AsyncInProgress::none(),
+                Arc::new(vec![1., 1., 1.].into()),
+                ShippingLabel::empty(),
             )
             .await
             .unwrap();
@@ -1838,8 +1899,8 @@ mod tests {
             .add_vector(
                 partition_id,
                 1.into(),
-                vec![1., 1., 1.].into(),
-                AsyncInProgress::none(),
+                Arc::new(vec![1., 1., 1.].into()),
+                ShippingLabel::empty(),
             )
             .await
             .unwrap();

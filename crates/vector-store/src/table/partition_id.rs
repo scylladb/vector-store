@@ -7,7 +7,7 @@ use crate::table::Idx;
 use anyhow::bail;
 use std::mem;
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, derive_more::From)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, derive_more::From)]
 pub struct PartitionId(u64);
 
 const _: () = assert!(

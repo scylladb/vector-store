@@ -3,18 +3,19 @@
  * SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
  */
 
-use crate::AsyncInProgress;
 use crate::ColumnName;
 use crate::Distance;
 use crate::Filter;
 use crate::IndexKey;
 use crate::Limit;
 use crate::PrimaryKey;
+use crate::ShippingLabel;
 use crate::Vector;
 use crate::table::PartitionId;
 use crate::table::PrimaryId;
 use scylla::value::CqlValue;
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -41,17 +42,21 @@ pub(crate) fn empty_column_values(
         .collect()
 }
 
+#[derive(Debug)]
 pub enum VsIndexModify {
+    MutationsInFlow {
+        tx: oneshot::Sender<anyhow::Result<NonZeroUsize>>,
+    },
     AddVector {
         partition_id: PartitionId,
         primary_id: PrimaryId,
-        embedding: Vector,
-        in_progress: AsyncInProgress,
+        embedding: Arc<Vector>,
+        shipping_label: ShippingLabel,
     },
     RemoveVector {
         partition_id: PartitionId,
         primary_id: PrimaryId,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     },
     RemovePartition {
         partition_id: PartitionId,
@@ -86,18 +91,19 @@ pub(super) enum Message {
 }
 
 pub(crate) trait VsIndexModifyExt {
+    async fn mutations_in_flow(&self) -> anyhow::Result<NonZeroUsize>;
     async fn add_vector(
         &self,
         partition_id: PartitionId,
         primary_id: PrimaryId,
-        embedding: Vector,
-        in_progress: AsyncInProgress,
+        embedding: Arc<Vector>,
+        shipping_label: ShippingLabel,
     ) -> anyhow::Result<()>;
     async fn remove_vector(
         &self,
         partition_id: PartitionId,
         primary_id: PrimaryId,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) -> anyhow::Result<()>;
     async fn remove_partition(&self, partition_id: PartitionId) -> anyhow::Result<()>;
 }
@@ -122,20 +128,26 @@ pub(crate) trait VsIndexSearchExt {
 }
 
 impl VsIndexModifyExt for mpsc::Sender<VsIndexModify> {
+    async fn mutations_in_flow(&self) -> anyhow::Result<NonZeroUsize> {
+        let (tx, rx) = oneshot::channel();
+        self.send(VsIndexModify::MutationsInFlow { tx }).await?;
+        rx.await?
+    }
+
     #[hotpath::measure]
     async fn add_vector(
         &self,
         partition_id: PartitionId,
         primary_id: PrimaryId,
-        embedding: Vector,
-        in_progress: AsyncInProgress,
+        embedding: Arc<Vector>,
+        shipping_label: ShippingLabel,
     ) -> anyhow::Result<()> {
         Ok(self
             .send(VsIndexModify::AddVector {
                 partition_id,
                 primary_id,
                 embedding,
-                in_progress,
+                shipping_label,
             })
             .await?)
     }
@@ -145,13 +157,13 @@ impl VsIndexModifyExt for mpsc::Sender<VsIndexModify> {
         &self,
         partition_id: PartitionId,
         primary_id: PrimaryId,
-        in_progress: AsyncInProgress,
+        shipping_label: ShippingLabel,
     ) -> anyhow::Result<()> {
         Ok(self
             .send(VsIndexModify::RemoveVector {
                 partition_id,
                 primary_id,
-                in_progress,
+                shipping_label,
             })
             .await?)
     }

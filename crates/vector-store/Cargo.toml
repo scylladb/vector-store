@@ -18,15 +18,13 @@ required-features = ["dev-tools"]
 [[bench]]
 name = "pipeline"
 harness = false
-required-features = ["in-progress"]
 
 [features]
 default = []
 dev-tools = []
 hotpath = ["hotpath/hotpath"]
 console = ["console-subscriber"]
-slow-test-hooks = []
-in-progress = []
+test-utils = []
 
 [dependencies]
 actson.workspace = true
@@ -61,7 +59,6 @@ rustls.workspace = true
 rustls-pki-types.workspace = true
 opensearch.workspace = true
 prometheus.workspace = true
-rand.workspace = true
 regex.workspace = true
 regex-syntax.workspace = true
 scylla.workspace = true
@@ -88,12 +85,14 @@ uuid.workspace = true
 axum-test.workspace = true
 criterion.workspace = true
 mockall.workspace = true
+rand.workspace = true
+rcgen.workspace = true
 reqwest.workspace = true
+rstest.workspace = true
 httpclient.workspace = true
 tempfile.workspace = true
 temp-env = "0.3.6"
 testclient.workspace = true
 tokio-stream.workspace = true
 tracing-test.workspace = true
-rcgen.workspace = true
-rstest.workspace = true
+vector-store = {workspace = true, features = ["test-utils"]}

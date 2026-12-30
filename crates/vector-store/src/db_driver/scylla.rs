@@ -647,7 +647,7 @@ impl DbDriver for ScyllaDriver {
         metrics.get_total_connections()
     }
 
-    #[cfg(feature = "in-progress")]
+    #[cfg(any(test, feature = "test-utils"))]
     fn make_in_progress_guard(&self, _: &PrimaryKey) -> Option<tokio::sync::mpsc::Sender<()>> {
         unimplemented!()
     }

@@ -22,11 +22,13 @@ use crate::tantivy::COMMIT_INTERVAL;
 use crate::tantivy::Index;
 use crate::tantivy::Indexes;
 use crate::tantivy::MAX_UNCOMMITTED_THRESHOLD;
+use crate::tantivy::MUTATIONS_IN_FLOW;
 use crate::tantivy::build_schema;
 use crate::worker::Worker;
 use crate::worker::WorkerExt;
 use anyhow::anyhow;
 use std::collections::HashSet;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::RwLock;
 use std::time::Duration;
@@ -35,7 +37,9 @@ use tantivy::schema::IndexRecordOption;
 use tantivy::schema::TextFieldIndexing;
 use tantivy::schema::TextOptions;
 use tokio::sync::mpsc;
+use tracing::Instrument;
 use tracing::debug;
+use tracing::error_span;
 
 pub(crate) struct Factory {
     worker: async_channel::Sender<Worker>,
@@ -147,88 +151,97 @@ pub(crate) fn new(
     worker: async_channel::Sender<Worker>,
     memory: mpsc::Sender<Memory>,
     commit_interval: Duration,
-    commit_threshold: usize,
+    commit_threshold: NonZeroUsize,
 ) -> mpsc::Sender<PatternIndex> {
     let (tx, mut rx) = mpsc::channel::<PatternIndex>(perf::channel_size().into());
-    tokio::spawn(async move {
-        let key = config.key;
-        debug!("pattern index actor starting for {key}");
-        let mut indexes = Indexes::new(
-            key.clone(),
-            Arc::clone(&table),
-            worker.clone(),
-            memory,
-            commit_interval,
-            commit_threshold,
-            new_index,
-        )
-        .await;
+    let key = config.key.clone();
+    tokio::spawn(
+        async move {
+            let key = config.key;
+            debug!("pattern index actor starting for {key}");
+            let mut indexes = Indexes::new(
+                key.clone(),
+                Arc::clone(&table),
+                worker.clone(),
+                memory,
+                commit_interval,
+                commit_threshold,
+                new_index,
+            )
+            .await;
 
-        loop {
-            tokio::select! {
-                msg = rx.recv() => {
-                    let Some(msg) = msg else {
-                        break;
-                    };
-                    match msg {
-                        PatternIndex::AddDocument {
-                            primary_id,
-                            document,
-                            in_progress,
-                        } => {
-                            let document =
-                                gram::framed(&config.case_sensitive.fold(document));
-                            indexes.add_document(primary_id, document, in_progress).await;
-                        }
-                        PatternIndex::RemoveDocument {
-                            primary_id,
-                            in_progress,
-                        } => {
-                            indexes.remove_document(primary_id, in_progress).await;
-                        }
-                        PatternIndex::Count { tx, index_key, .. } => {
-                            _ = tx.send(Ok(indexes.count(&index_key)));
-                        }
-                        PatternIndex::Like {
-                            index_key,
-                            pattern,
-                            limit,
-                            tx,
-                        } => {
-                            let Some(index) = indexes.get(&index_key) else {
-                                _ = tx.send(Ok(vec![]));
-                                continue;
-                            };
-                            let pattern = config.case_sensitive.fold(pattern);
-                            let table = Arc::clone(&table);
-                            worker
-                                .spawn_blocking(move || {
-                                    let result = handle_like(
-                                        &index,
-                                        table.as_ref(),
-                                        &index_key,
-                                        &pattern,
-                                        limit,
-                                    );
-                                    _ = tx.send(result);
-                                })
-                                .await;
+            loop {
+                tokio::select! {
+                    msg = rx.recv() => {
+                        let Some(msg) = msg else {
+                            break;
+                        };
+                        match msg {
+                            PatternIndex::MutationsInFlow { tx } => {
+                                _ = tx.send(Ok(MUTATIONS_IN_FLOW));
+                            }
+                            PatternIndex::AddDocument {
+                                primary_id,
+                                document,
+                                shipping_label,
+                            } => {
+                                let document = Arc::new(gram::framed(
+                                    &config.case_sensitive.fold(&document)
+                                ));
+                                indexes.add_document(primary_id, document, shipping_label).await;
+                            }
+                            PatternIndex::RemoveDocument {
+                                primary_id,
+                                shipping_label,
+                            } => {
+                                indexes.remove_document(primary_id, shipping_label).await;
+                            }
+                            PatternIndex::Count { tx, index_key, .. } => {
+                                _ = tx.send(Ok(indexes.count(&index_key)));
+                            }
+                            PatternIndex::Like {
+                                index_key,
+                                pattern,
+                                limit,
+                                tx,
+                            } => {
+                                let Some(index) = indexes.get(&index_key) else {
+                                    _ = tx.send(Ok(vec![]));
+                                    continue;
+                                };
+                                let pattern = config.case_sensitive.fold(&pattern);
+                                let table = Arc::clone(&table);
+                                worker
+                                    .spawn_blocking(move || {
+                                        let result = handle_like(
+                                            &index,
+                                            table.as_ref(),
+                                            &index_key,
+                                            &pattern,
+                                            limit,
+                                        );
+                                        _ = tx.send(result);
+                                    })
+                                    .await;
+                            }
+                            PatternIndex::Commit => indexes.commit_or_reload(),
                         }
                     }
+                    _ = indexes.commit_interval_tick() => indexes.commit_or_reload(),
                 }
-                _ = indexes.commit_interval_tick() => indexes.commit_or_reload(),
             }
+            debug!("pattern index actor finished for {key}");
         }
-        debug!("pattern index actor finished for {key}");
-    });
+        .instrument(error_span!("pattern-index-tantivy", "{key}")),
+    );
     tx
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::AsyncInProgress;
     use crate::CaseSensitive;
+    use crate::ShippingLabel;
     use crate::memory::Allocate;
     use crate::pattern_index::PatternIndexExt;
     use crate::table::MockTableSearch;
@@ -241,7 +254,7 @@ mod tests {
     use std::num::NonZeroUsize;
 
     const TEST_COMMIT_INTERVAL: Duration = Duration::from_millis(50);
-    const TEST_COMMIT_THRESHOLD: usize = 3;
+    const TEST_COMMIT_THRESHOLD: NonZeroUsize = NonZeroUsize::new(3).unwrap();
 
     fn make_sender_with_memory(
         table: Arc<RwLock<MockTableSearch>>,
@@ -285,7 +298,10 @@ mod tests {
     async fn rm_doc(sender: &mpsc::Sender<PatternIndex>, primary: u64) {
         let (tx, mut rx) = mpsc::channel(1);
         sender
-            .remove_document(primary.into(), AsyncInProgress::fullscan(tx))
+            .remove_document(
+                primary.into(),
+                ShippingLabel::empty().with_in_progress_guard(tx),
+            )
             .await
             .unwrap();
         rx.recv().await;
@@ -303,8 +319,8 @@ mod tests {
             sender
                 .add_document(
                     primary.into(),
-                    content.into(),
-                    AsyncInProgress::fullscan(tx),
+                    Arc::new(content.into()),
+                    ShippingLabel::empty().with_in_progress_guard(tx),
                 )
                 .await
                 .unwrap();

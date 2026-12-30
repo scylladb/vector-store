@@ -11,12 +11,15 @@ use crate::db_basic::Table;
 use crate::vs_index::usearch_test_config;
 use httpapi::NodeStatus;
 use httpclient::HttpClient;
+use rstest::rstest;
 use scylla::cluster::metadata::ColumnType;
 use scylla::cluster::metadata::NativeType;
 use scylla::routing::Token;
 use scylla::value::CqlValue;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::AtomicI32;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::info;
@@ -36,16 +39,17 @@ use vector_store::NonemptyArc;
 use vector_store::Quantization;
 use vector_store::SpaceType;
 
+#[rstest]
+#[timeout(Duration::from_secs(10))]
 #[tokio::test]
-#[cfg_attr(not(feature = "in-progress"), ignore = "requires in-progress")]
 /// The test case scenario:
 /// - start scylla cluster
 /// - create a keyspace and a table with 1_000 vectors
 /// - check used memory - setup limit memory as `used memory + 20MB`
 /// - start the vector-store with the memory limit
 /// - start building an index
-/// - vector-store should finish building an index, but not all vectors should be stored -
-///   vector-store should reach the memory limit and discard some vectors
+/// - vector-store should finish building an index and all vectors should be stored -
+///   vector-store should reach the memory limit and retry some vectors
 async fn memory_limit_during_index_build() {
     crate::enable_tracing();
 
@@ -93,46 +97,67 @@ async fn memory_limit_during_index_build() {
     )
     .unwrap();
 
-    let (tx_outer, rx_outer) = mpsc::channel(1);
-    db.add_index(Index::new(index.clone()).with_range_scan(
-        Token::new(TOKEN_MIN),
-        Box::new({
-            let mut rx_outer = Some(rx_outer);
-            let db = db.clone();
-            move || {
-                let (tx, rx) = mpsc::channel(1);
-                let Some(mut rx_outer) = rx_outer.take() else {
-                    return rx;
-                };
-                let db = db.clone();
+    const VECTOR_COUNT: usize = 10;
 
-                tokio::spawn(async move {
-                    let mut pk = 0;
-                    while let Some(item) = rx_outer.recv().await {
-                        pk += 1;
-                        let (tx_in_progress, mut rx_in_progress) = mpsc::channel(1);
-                        db.set_make_in_progress_guard(Some(Box::new({
-                            let tx_in_progress = tx_in_progress.clone().downgrade();
-                            move |_| tx_in_progress.upgrade()
-                        })));
-                        tx.send(Ok(DbRow {
-                            columns: vec![
-                                Some(DbValue::Value(CqlValue::Int(pk))),
-                                Some(DbValue::Vector(item)),
-                                Some(DbValue::Value(CqlValue::BigInt(10))),
-                            ],
-                        }))
-                        .await
-                        .unwrap();
-                        // wait until in-progress marker is dropped
-                        drop(tx_in_progress);
-                        while rx_in_progress.recv().await.is_some() {}
+    let (tx_outer, rx_outer) = mpsc::channel(1);
+    let pk_next = Arc::new(AtomicI32::new(0));
+    db.add_index(
+        Index::new(index.clone())
+            .with_range_scan(
+                Token::new(TOKEN_MIN),
+                Box::new({
+                    let mut rx_outer = Some(rx_outer);
+                    let db = db.clone();
+                    let pk_next = Arc::clone(&pk_next);
+                    move || {
+                        let (tx, rx) = mpsc::channel(VECTOR_COUNT);
+                        let Some(mut rx_outer) = rx_outer.take() else {
+                            return Ok(rx);
+                        };
+                        let db = db.clone();
+                        let pk_next = Arc::clone(&pk_next);
+
+                        tokio::spawn(async move {
+                            let (tx_in_progress_guard, mut rx_in_progress_guard) = mpsc::channel(1);
+                            while let Some(item) = rx_outer.recv().await {
+                                let pk = pk_next.fetch_add(1, Ordering::Relaxed);
+                                db.set_make_in_progress_guard(Some(Box::new({
+                                    let tx_in_progress_guard =
+                                        tx_in_progress_guard.clone().downgrade();
+                                    move |_| tx_in_progress_guard.upgrade()
+                                })));
+                                tx.send(Ok(DbRow {
+                                    columns: vec![
+                                        Some(DbValue::Value(CqlValue::Int(pk))),
+                                        Some(DbValue::Vector(item)),
+                                        Some(DbValue::Value(CqlValue::BigInt(10))),
+                                    ],
+                                }))
+                                .await
+                                .unwrap();
+                            }
+                            // wait until in-progress marker is dropped
+                            drop(tx_in_progress_guard);
+                            while rx_in_progress_guard.recv().await.is_some() {}
+                        });
+                        Ok(rx)
                     }
-                });
-                rx
-            }
-        }),
-    ))
+                }),
+            )
+            .with_fetch_row(db_basic::fetch_row(|pk| {
+                let CqlValue::Int(pk) = pk.get(0).unwrap() else {
+                    unreachable!();
+                };
+                Ok(Some(DbRow {
+                    columns: vec![
+                        Some(DbValue::Vector(
+                            vec![pk as f32, pk as f32, pk as f32].into(),
+                        )),
+                        Some(DbValue::Value(CqlValue::BigInt(10))),
+                    ],
+                }))
+            })),
+    )
     .unwrap();
 
     const LIMIT_MEMORY: u64 = 20 * 1024 * 1024; // 20 MB - it shouldn't be enough to index any vector
@@ -160,8 +185,6 @@ async fn memory_limit_during_index_build() {
         "Waiting for index to be bootstrapping",
     )
     .await;
-
-    const VECTOR_COUNT: usize = 10;
 
     info!("Send vectors to be indexed - they shouldn't be indexed, because of the memory limit");
     for i in 0..VECTOR_COUNT {
@@ -228,7 +251,7 @@ async fn memory_limit_during_index_build() {
             .await
             .unwrap()
             .count,
-        VECTOR_COUNT,
-        "Expected only last part of vectors to be indexed"
+        VECTOR_COUNT * 2,
+        "All vectors should be indexed"
     );
 }

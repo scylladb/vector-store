@@ -229,7 +229,7 @@ pub trait DbDriver: Clone + Send + Sync + 'static {
 
     fn connection_timeouts(&self, metrics: &Self::Metrics) -> u64;
 
-    #[cfg(feature = "in-progress")]
+    #[cfg(any(test, feature = "test-utils"))]
     fn make_in_progress_guard(
         &self,
         primary_key: &PrimaryKey,
@@ -294,9 +294,9 @@ pub(crate) mod tests {
     use std::iter;
 
     #[derive(Clone, Debug)]
-    pub(crate) struct UnimplementedDbDriver;
+    pub(crate) struct MockDbDriver;
 
-    impl DbDriver for UnimplementedDbDriver {
+    impl DbDriver for MockDbDriver {
         type Session = ();
         type Statement = ();
         type Cluster = ();
@@ -512,9 +512,8 @@ pub(crate) mod tests {
             unimplemented!()
         }
 
-        #[cfg(feature = "in-progress")]
         fn make_in_progress_guard(&self, _: &PrimaryKey) -> Option<tokio::sync::mpsc::Sender<()>> {
-            unimplemented!()
+            None
         }
     }
 }
