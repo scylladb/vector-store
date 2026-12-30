@@ -237,10 +237,12 @@ jobs:
           path: vector-store-${{ env.VECTOR_VERSION }}.cdx.json
           if-no-files-found: warn
 
-  # This job and the two below publish the release or log in to a cloud, so they
-  # use the `release` environment: each waits for a reviewer, and only then gets
-  # the secrets, which are stored in the environment. The last job uses
-  # `release-followup`, which has no reviewer (docs/releasing.md).
+  # This job and the two below publish the release or log in to a cloud, so each
+  # waits for a reviewer of its environment, and only then gets the secrets and
+  # variables stored there. build-cloud-images has an environment of its own,
+  # because Docker Hub, AWS and GCP see only the environment of a job that logs
+  # in, not its name. The last job uses `release-followup`, which has no reviewer
+  # (docs/releasing.md).
 
   # Push the per-arch images built by the build job (no rebuild) and combine
   # them into a multi-arch manifest.
@@ -413,7 +415,7 @@ jobs:
   build-cloud-images:
     needs: [release-check-version, push-docker, upload-release-assets]
     runs-on: ubuntu-latest
-    environment: release    # the AWS role trusts only this environment
+    environment: release-cloud    # AWS and GCP trust only this environment
     permissions:
       contents: write     # to attach the packer manifest to the release
       id-token: write     # to log in to AWS and GCP with OIDC

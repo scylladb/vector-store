@@ -86,11 +86,12 @@ docker buildx imagetools create --tag scylladb/vector-store:latest scylladb/vect
 ### Approval
 
 The jobs that publish the release or log in to a cloud wait until a reviewer of
-the GitHub environment `release` approves them, under **Review deployments** on
-the run page. A release needs two approvals, a minute or so apart:
+their GitHub environment approves them, under **Review deployments** on the run
+page. A release needs two approvals, a minute or so apart:
 
 1. `push-docker` and `upload-release-assets`, after the tests and the build
-2. `build-cloud-images`, when these two are done
+   (environment `release`)
+2. `build-cloud-images`, when these two are done (environment `release-cloud`)
 
 Before the first approval, check that:
 
@@ -107,10 +108,11 @@ environment, `release-followup`, needs no approval.
 
 Required settings:
 
-- `release`: at least two reviewers, with **Prevent self-review** turned on.
-  Without it, a reviewer who started the release could approve it alone.
-- Both environments: deployments only from `master` and from version tags, and
-  no bypass for administrators.
+- `release` and `release-cloud`: at least two reviewers, with **Prevent
+  self-review** turned on. Without it, a reviewer who started the release could
+  approve it alone.
+- All three environments: deployments only from `master` and from version tags,
+  and no bypass for administrators.
 - A ruleset that limits who can create version tags. Nothing else protects the
   secret of `release-followup`.
 - Docker Hub: an OIDC connection of the `scylladb` organization that accepts only
@@ -119,6 +121,10 @@ Required settings:
   `DOCKERHUB_OIDC_CONNECTIONID` of the environment `release` holds its ID, which
   is not a secret. `push-docker` logs in with it, so there is no Docker Hub token
   to store.
+- AWS and GCP: the role and the workload identity provider accept only the
+  subject `repo:scylladb/vector-store:environment:release-cloud`. The secrets of
+  the environment `release-cloud` hold their names. Do not let them accept
+  `release` too: `push-docker` could then log in to both clouds.
 
 GitHub creates a missing environment without any protection when a job uses it,
 so set up a deleted one again before the next release.
