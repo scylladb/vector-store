@@ -351,6 +351,90 @@ async fn fts_bm25_search_unparsable_query_returns_400() {
 }
 
 #[tokio::test]
+async fn fts_deeply_nested_query_is_answered_or_rejected() {
+    crate::enable_tracing();
+
+    let (client, keyspace_name, index_name, _db, (_server, config_tx)) =
+        setup_fts_and_wait([(vec![CqlValue::Int(1)], "a quiet fox", 10)], 1).await;
+    // The queries far over the nesting limit have to get past the limit on the length.
+    config_tx
+        .config
+        .send(Arc::new(Config {
+            fts_max_query_length: NonZeroUsize::new(1_000_000),
+            ..fts_config()
+        }))
+        .unwrap();
+    wait_for(
+        || async {
+            client
+                .post_bm25(
+                    &keyspace_name,
+                    &index_name,
+                    "a".repeat(1_000_000),
+                    NonZeroUsize::new(10).unwrap().into(),
+                )
+                .await
+                .status()
+                == StatusCode::OK
+        },
+        "Waiting for the new query length limit",
+    )
+    .await;
+    let nested =
+        |open: &str, close: &str, n: usize| format!("{}fox{}", open.repeat(n), close.repeat(n));
+    // A query that only excludes documents is an error, so it needs another term.
+    let negated = |n: usize| format!("quiet {}", nested("NOT ", "", n));
+    // The nesting limit is 500 parentheses and repeated `NOT`s in total.
+    let cases = [
+        (nested("(", ")", 500), StatusCode::OK),
+        (nested("(quiet ", ")", 500), StatusCode::OK),
+        (nested("(quiet ", ")^2", 500), StatusCode::OK),
+        (nested("+(+quiet +", ")", 500), StatusCode::OK),
+        (nested("(quiet NOT ", ")", 500), StatusCode::OK),
+        (negated(501), StatusCode::OK),
+        // The deepest parsed query, but the search stops at a clause with only a `NOT`.
+        (
+            nested("(quiet OR quiet AND NOT ", ")^2", 500),
+            StatusCode::OK,
+        ),
+        // The known query that takes the most stack for its number of parentheses: each of them
+        // adds a boost, a clause for `OR` and one for `AND`.
+        (nested("(quiet OR quiet AND ", ")^2", 500), StatusCode::OK),
+        (nested("(", ")", 501), StatusCode::BAD_REQUEST),
+        (nested("(quiet NOT ", ")", 501), StatusCode::BAD_REQUEST),
+        (negated(502), StatusCode::BAD_REQUEST),
+        // Without the limit, these overflow the stack of the parser.
+        (nested("(", ")", 100_000), StatusCode::BAD_REQUEST),
+        (nested("(", "", 100_000), StatusCode::BAD_REQUEST),
+        (nested("-(", ")", 100_000), StatusCode::BAD_REQUEST),
+        (nested("NOT ", "", 100_000), StatusCode::BAD_REQUEST),
+    ];
+
+    for (query, expected) in cases {
+        let bm25 = client
+            .post_bm25(
+                &keyspace_name,
+                &index_name,
+                query.clone(),
+                NonZeroUsize::new(10).unwrap().into(),
+            )
+            .await;
+        let highlight = client
+            .post_highlight(
+                &keyspace_name,
+                &index_name,
+                query.clone(),
+                vec!["a quiet fox".into()],
+            )
+            .await;
+
+        let start = &query[..query.len().min(20)];
+        assert_eq!(bm25.status(), expected, "bm25 {start}");
+        assert_eq!(highlight.status(), expected, "highlight {start}");
+    }
+}
+
+#[tokio::test]
 async fn fts_query_over_length_limit_returns_400() {
     crate::enable_tracing();
 
