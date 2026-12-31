@@ -32,6 +32,9 @@ use crate::Positions;
 use crate::Quantization;
 use crate::SpaceType;
 use crate::TableName;
+use crate::config_manager::credentials_changes;
+use crate::config_manager::mask_username;
+use crate::config_manager::mask_username_in;
 use crate::cql_types;
 use crate::db_driver::DbIndexInfo;
 use crate::db_index;
@@ -51,7 +54,6 @@ use itertools::Itertools;
 use regex::Regex;
 use scylla::cluster::metadata::ColumnType;
 use scylla::cluster::metadata::NativeType;
-use secrecy::ExposeSecret;
 use std::collections::BTreeMap;
 use std::convert::identity;
 use std::num::NonZeroUsize;
@@ -369,6 +371,7 @@ pub(crate) async fn new<T: DbDriver>(
                                 &node_state
                             ).await {
                                 Ok(session) => {
+                                    let user = CqlUser(config.credentials.as_ref());
                                     if statements.is_none() {
                                         let new_statements = Statements::new(
                                             session.clone(),
@@ -381,7 +384,11 @@ pub(crate) async fn new<T: DbDriver>(
                                         statements = match new_statements {
                                             Ok(statements) => Some(Arc::new(statements)),
                                             Err(err) => {
-                                                error!("Failed to prepare statements: {err:#}");
+                                                error!(
+                                                    "Failed to prepare statements on ScyllaDB at {}, {user}: {}",
+                                                    config.scylladb_uri,
+                                                    user.describe_error(&err)
+                                                );
                                                 continue;
                                             }
                                         };
@@ -389,14 +396,15 @@ pub(crate) async fn new<T: DbDriver>(
                                     node_state.send_event(Event::ConnectedToDb).await;
                                     internals.create_session(Some(Box::new(session.clone()))).await;
                                     session_tx.send(Some(session)).ok();
-                                    info!("Connected to ScyllaDB at {}", config.scylladb_uri);
+                                    info!("Connected to ScyllaDB at {}, {user}", config.scylladb_uri);
                                 }
                                 Err(e) => {
+                                    let user = CqlUser(config.credentials.as_ref());
                                     error!(
-                                        "Failed to connect to ScyllaDB (error: {}) at {}, retrying in {}s",
-                                        e,
+                                        "Failed to connect to ScyllaDB at {}, {user}, retrying in {}s: {}",
                                         config.scylladb_uri,
-                                        RECONNECT_TIMEOUT.as_secs()
+                                        RECONNECT_TIMEOUT.as_secs(),
+                                        user.describe_error(&e)
                                     );
                                     internals.create_session(None).await;
                                 }
@@ -615,7 +623,12 @@ fn reconnect_reasons(old_config: &Config, new_config: &Config) -> Vec<&'static s
     if new_config.scylladb_uri != old_config.scylladb_uri {
         reasons.push("ScyllaDB URI");
     }
-    if credentials_changed(&old_config.credentials, &new_config.credentials) {
+    if !credentials_changes(
+        old_config.credentials.as_ref(),
+        new_config.credentials.as_ref(),
+    )
+    .is_empty()
+    {
         reasons.push("ScyllaDB credentials");
     }
     if new_config.cql_connection_timeout != old_config.cql_connection_timeout {
@@ -643,25 +656,51 @@ fn reconnect_reasons(old_config: &Config, new_config: &Config) -> Vec<&'static s
     reasons
 }
 
-fn credentials_changed(
-    old_credentials: &Option<Credentials>,
-    new_credentials: &Option<Credentials>,
-) -> bool {
-    match (old_credentials, new_credentials) {
-        (None, None) => false,
-        (Some(_), None) | (None, Some(_)) => true,
-        (Some(old_creds), Some(new_creds)) => {
-            old_creds.username != new_creds.username
-                || old_creds.certificate_path != new_creds.certificate_path
-                || match (&old_creds.password, &new_creds.password) {
-                    (None, None) => false,
-                    (Some(_), None) | (None, Some(_)) => true,
-                    (Some(old_pass), Some(new_pass)) => {
-                        old_pass.expose_secret() != new_pass.expose_secret()
-                    }
-                }
+/// Describes, for log messages, the username a ScyllaDB session is configured with. When
+/// authentication fails, this is the first thing support needs to know. It is the configured
+/// username, not proof that ScyllaDB checked it: a server without authentication accepts the
+/// session without asking for credentials. The username is masked, and the password is never
+/// included.
+struct CqlUser<'a>(Option<&'a Credentials>);
+
+impl CqlUser<'_> {
+    fn username(&self) -> Option<&str> {
+        self.0.and_then(|creds| creds.username.as_deref())
+    }
+
+    /// Formats, for the log, the error that setting up a session failed with. ScyllaDB names the
+    /// role in some of its errors ("<name> is not permitted to log in"), which would put the full
+    /// name in the log next to the masked one, so the username is masked in the error text too.
+    fn describe_error(&self, error: &anyhow::Error) -> String {
+        mask_username_in(&error_chain(error), self.username())
+    }
+}
+
+impl std::fmt::Display for CqlUser<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.username() {
+            Some(username) => write!(f, "configured username {:?}", mask_username(username)),
+            None => write!(f, "no username configured"),
         }
     }
+}
+
+/// Formats an error with its causes, like `{:#}` does, but leaves out a cause whose text is
+/// already there. The ScyllaDB driver's errors repeat the text of their cause in their own, so
+/// `{:#}` prints one server message several times.
+fn error_chain(error: &anyhow::Error) -> String {
+    error
+        .chain()
+        .map(ToString::to_string)
+        .fold(String::new(), |text, cause| {
+            if text.is_empty() {
+                cause
+            } else if text.contains(&cause) {
+                text
+            } else {
+                format!("{text}: {cause}")
+            }
+        })
 }
 
 struct Statements<T: DbDriver> {
@@ -1635,6 +1674,106 @@ pub(crate) mod tests {
         assert_eq!(
             reconnect_reasons(&old_config, &new_config),
             vec!["CQL preferred rack"]
+        );
+    }
+
+    #[test]
+    fn reconnects_when_password_changes() {
+        let config = |password: &str| Config {
+            credentials: Some(crate::Credentials {
+                username: Some("vector_store".to_string()),
+                password: Some(secrecy::SecretString::new(password.into())),
+                certificate_path: None,
+            }),
+            ..Config::default()
+        };
+
+        assert_eq!(
+            reconnect_reasons(&config("old_pass"), &config("new_pass")),
+            vec!["ScyllaDB credentials"]
+        );
+        assert!(reconnect_reasons(&config("old_pass"), &config("old_pass")).is_empty());
+    }
+
+    #[test]
+    fn cql_user_masks_the_username_and_omits_the_password() {
+        let credentials = Credentials {
+            username: Some("vector_store".to_string()),
+            password: Some(secrecy::SecretString::new("s3ntinel-pa55word".into())),
+            certificate_path: None,
+        };
+
+        let description = CqlUser(Some(&credentials)).to_string();
+
+        assert_eq!(description, "configured username \"ve**********\"");
+    }
+
+    #[test]
+    fn cql_user_without_a_username() {
+        let certificate_only = Credentials {
+            username: None,
+            password: None,
+            certificate_path: Some("/path/to/cert.pem".into()),
+        };
+
+        assert_eq!(CqlUser(None).to_string(), "no username configured");
+        assert_eq!(
+            CqlUser(Some(&certificate_only)).to_string(),
+            "no username configured"
+        );
+    }
+
+    #[test]
+    fn cql_user_masks_the_username_in_an_error() {
+        let credentials = Credentials {
+            username: Some("admin".to_string()),
+            password: None,
+            certificate_path: None,
+        };
+        let error =
+            anyhow!("Authentication error, Error message: admin is not permitted to log in");
+
+        assert_eq!(
+            CqlUser(Some(&credentials)).describe_error(&error),
+            "Authentication error, Error message: ad*** is not permitted to log in"
+        );
+        assert_eq!(
+            CqlUser(None).describe_error(&error),
+            "Authentication error, Error message: admin is not permitted to log in"
+        );
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("bad credentials")]
+    struct ServerError;
+
+    /// Repeats the text of its cause in its own, the way the ScyllaDB driver's errors do.
+    #[derive(Debug, thiserror::Error)]
+    #[error("the connection pool is broken: {0}")]
+    struct DriverError(#[source] ServerError);
+
+    #[test]
+    fn error_chain_prints_a_cause_once_when_the_error_repeats_it() {
+        let error = anyhow::Error::from(DriverError(ServerError));
+
+        assert_eq!(
+            format!("{error:#}"),
+            "the connection pool is broken: bad credentials: bad credentials"
+        );
+        assert_eq!(
+            error_chain(&error),
+            "the connection pool is broken: bad credentials"
+        );
+    }
+
+    #[test]
+    fn error_chain_keeps_a_cause_that_the_error_does_not_repeat() {
+        let error = anyhow::Error::from(DriverError(ServerError))
+            .context("Failed to read certificate file");
+
+        assert_eq!(
+            error_chain(&error),
+            "Failed to read certificate file: the connection pool is broken: bad credentials"
         );
     }
 
