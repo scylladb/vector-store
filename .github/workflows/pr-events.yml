@@ -38,7 +38,7 @@ permissions: {}
 
 jobs:
   event:
-    uses: scylladb/github-automation/.github/workflows/read-pr-event.yaml@2410a588eb604bcec7d8cb69e7f9adf23550ddff
+    uses: scylladb/github-automation/.github/workflows/read-pr-event.yaml@293768ad7cccdcf7db0e4d0cd58795abc2e2c3c4
     permissions:
       actions: read
       pull-requests: read
@@ -46,7 +46,7 @@ jobs:
   jira-sync:
     needs: event
     if: needs.event.outputs.pr_number != ''
-    uses: scylladb/github-automation/.github/workflows/main_pr_events_jira_sync.yml@2410a588eb604bcec7d8cb69e7f9adf23550ddff
+    uses: scylladb/github-automation/.github/workflows/main_pr_events_jira_sync.yml@293768ad7cccdcf7db0e4d0cd58795abc2e2c3c4
     permissions:
       contents: read
       pull-requests: write
