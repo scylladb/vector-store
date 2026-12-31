@@ -38,6 +38,14 @@ for arch in $archs ; do
     assets+=("$docker_sbom")
 done
 
+# checksums of the bare file names, so that `sha256sum --check` works in the
+# directory the assets are downloaded to
+checksums=target/SHA256SUMS
+for asset in "${assets[@]}" ; do
+    (cd "$(dirname "$asset")" && sha256sum "$(basename "$asset")")
+done > $checksums
+assets+=("$checksums")
+
 echo "uploading ${#assets[@]} assets to release $tag:"
 for asset in "${assets[@]}" ; do
     echo "  $asset"

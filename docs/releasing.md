@@ -60,6 +60,7 @@ files `scripts/upload-release` uploads by hand:
 - `vector-store-{version}-{amd64,arm64}.tar.gz`
 - `vector-store-{version}.cdx.json`
 - `vector-store-docker-{version}-{amd64,arm64}.cdx.json`
+- `SHA256SUMS`, the checksums of the files above
 
 It runs before `build-cloud-images` on purpose: the packer provisioner installs
 the service by downloading the tarball from the release page (see
@@ -172,6 +173,38 @@ has failed, re-run it after editing. The job summary shows the message it
 posted. Slack answers a refused message with HTTP 200, so the job checks the
 `ok` field of the reply and fails, naming Slack's error, when it is false.
 
+### Verifying a release
+
+`SHA256SUMS` covers the archives and the SBOMs, but not
+`vector-store-cloud-images-{version}.json`, which is attached later. In the
+directory with the downloaded assets run:
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+This finds a damaged download. It does not prove who built the file, since
+whoever can replace an asset can replace `SHA256SUMS` too. For that, the
+workflow also creates a signed
+[build provenance attestation](https://docs.github.com/en/actions/concepts/security/artifact-attestations)
+for the archives and SBOMs, and for the `{version}` and `{version}-{arch}`
+Docker images. GitHub keeps the attestations, and `gh` checks them:
+
+```bash
+gh attestation verify vector-store-X.Y.Z-amd64.tar.gz -R scylladb/vector-store \
+    --signer-workflow scylladb/vector-store/.github/workflows/release.yaml \
+    --source-ref refs/tags/X.Y.Z
+gh attestation verify oci://docker.io/scylladb/vector-store:X.Y.Z -R scylladb/vector-store \
+    --signer-workflow scylladb/vector-store/.github/workflows/release.yaml \
+    --source-ref refs/tags/X.Y.Z
+```
+
+`--source-ref` is the ref the workflow ran on, so leave it out for images
+pushed by a `workflow_dispatch` run. The attestation of such an image also names
+the commit of that ref, and not the one of the version that was built. Releases
+built with the scripts below have `SHA256SUMS` but no attestations, and those
+before this was introduced have neither.
+
 ## Manual release
 
 In case you want to build the release manually, you can use the scripts in
@@ -242,9 +275,9 @@ upload script to do this:
 ./scripts/upload-release
 ```
 
-This will upload all tar.gz archives and SBOM files to the GitHub release
-matching the current version tag. It requires the `gh` CLI to be installed and
-authenticated.
+This will upload all tar.gz archives and SBOM files, and a `SHA256SUMS` file
+with their checksums, to the GitHub release matching the current version tag.
+It requires the `gh` CLI to be installed and authenticated.
 
 ## Registering the release in siren
 
