@@ -20,7 +20,11 @@ dockerfile=$(cat <<EOF
 FROM redhat/ubi9-minimal:9.9-1798010985@sha256:66d1fdeeb28ccb47a769750494fddba2b23ddbca7dc3958f67ede3ff1d501b3d
 ARG TARGETARCH
 RUN mkdir /opt/vector-store
-COPY target/\$TARGETARCH/release/vector-store /opt/vector-store
+COPY --chmod=755 target/\$TARGETARCH/release/vector-store /opt/vector-store
+# The user is numeric, as the base image has no other user than root, and as
+# Kubernetes can check runAsNonRoot only for a numeric one. It needs no entry in
+# /etc/passwd: the service writes no files and does not look up its user.
+USER 10001:10001
 CMD ["/opt/vector-store/vector-store"]
 EOF
 )
