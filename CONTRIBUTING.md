@@ -66,6 +66,12 @@ cargo clippy --version
   ```sh
   cargo clippy --all-targets
   ```
+- **Workflow Check:** After changing a GitHub Actions workflow, check it for
+  security mistakes with [zizmor](https://docs.zizmor.sh/), which
+  `scripts/install-cargo-tools` installs:
+  ```sh
+  GH_TOKEN=$(gh auth token) zizmor --strict-collection .
+  ```
 
 Static checks run automatically in CI. All warnings are treated as errors (`RUSTFLAGS=-Dwarnings`). These checks must pass before merging.
 
