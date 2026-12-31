@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
  */
 
+use crate::ConfigSenders;
 use crate::create_config_channels;
 use crate::db_basic;
 use crate::db_basic::DbBasic;
@@ -25,6 +26,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 use uuid::Uuid;
 use vector_store::ColumnName;
 use vector_store::Config;
@@ -56,20 +58,24 @@ fn fts_index_metadata(primary_key_columns: impl IntoIterator<Item = ColumnName>)
     }
 }
 
+fn fts_config() -> Config {
+    Config {
+        vector_store_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        ..Default::default()
+    }
+}
+
 async fn setup_fts_store(
     primary_keys: impl IntoIterator<Item = ColumnName>,
     partition_key_count: usize,
     columns: impl IntoIterator<Item = (ColumnName, NativeType)>,
     range_scan_fn: RangeScanFn,
 ) -> (
-    impl std::future::Future<Output = (HttpClient, impl Sized, impl Sized)>,
+    impl std::future::Future<Output = (HttpClient, impl Sized, ConfigSenders)>,
     IndexMetadata,
     DbBasic,
 ) {
-    let config = Config {
-        vector_store_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-        ..Default::default()
-    };
+    let config = fts_config();
 
     let db = db_basic::new();
 
@@ -163,7 +169,7 @@ pub(crate) async fn setup_fts_and_wait(
     httpapi::KeyspaceName,
     httpapi::IndexName,
     DbBasic,
-    impl Sized,
+    (impl Sized, ConfigSenders),
 ) {
     let docs: Vec<_> = documents
         .into_iter()
@@ -342,6 +348,126 @@ async fn fts_bm25_search_unparsable_query_returns_400() {
         .await;
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn fts_query_over_length_limit_returns_400() {
+    crate::enable_tracing();
+
+    let (client, keyspace_name, index_name, _db, (_server, config_tx)) =
+        setup_fts_and_wait([(vec![CqlValue::Int(1)], "a quiet fox", 10)], 1).await;
+    let assert_statuses = async |length: usize, expected| {
+        // The length is in bytes, and every `ó` takes two.
+        let query = "ó".repeat(length / 2);
+        let bm25 = client
+            .post_bm25(
+                &keyspace_name,
+                &index_name,
+                query.clone(),
+                NonZeroUsize::new(10).unwrap().into(),
+            )
+            .await;
+        let highlight = client
+            .post_highlight(
+                &keyspace_name,
+                &index_name,
+                query,
+                vec!["a quiet fox".into()],
+            )
+            .await;
+        assert_eq!(bm25.status(), expected, "bm25 with {length} bytes");
+        assert_eq!(
+            highlight.status(),
+            expected,
+            "highlight with {length} bytes"
+        );
+    };
+
+    assert_statuses(32_000, StatusCode::OK).await;
+    assert_statuses(32_002, StatusCode::BAD_REQUEST).await;
+
+    // The limit can be changed without a restart.
+    config_tx
+        .config
+        .send(Arc::new(Config {
+            fts_max_query_length: NonZeroUsize::new(100),
+            ..fts_config()
+        }))
+        .unwrap();
+    wait_for(
+        || async {
+            client
+                .post_bm25(
+                    &keyspace_name,
+                    &index_name,
+                    "a".repeat(102),
+                    NonZeroUsize::new(10).unwrap().into(),
+                )
+                .await
+                .status()
+                == StatusCode::BAD_REQUEST
+        },
+        "Waiting for the new query length limit",
+    )
+    .await;
+    assert_statuses(100, StatusCode::OK).await;
+    assert_statuses(102, StatusCode::BAD_REQUEST).await;
+}
+
+#[tokio::test]
+async fn fts_query_with_nested_groups_after_tabs_or_line_breaks_does_not_hang() {
+    crate::enable_tracing();
+
+    // If the parser gets the tab or line break, each level doubles its time. Then this many levels
+    // take days, and otherwise well under a second.
+    const LEVELS: usize = 40;
+    const TIMEOUT: Duration = Duration::from_secs(30);
+    let (client, keyspace_name, index_name, _db, _hold) =
+        setup_fts_and_wait([(vec![CqlValue::Int(1)], "a quiet fox", 10)], 1).await;
+
+    for whitespace in ["\t", "\r", "\n"] {
+        let query = format!("{}fox", format!("NOT{whitespace}f:(").repeat(LEVELS));
+
+        let response = tokio::time::timeout(
+            TIMEOUT,
+            client.post_bm25(
+                &keyspace_name,
+                &index_name,
+                query,
+                NonZeroUsize::new(10).unwrap().into(),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("timed out with {whitespace:?}"));
+
+        // The groups are not closed.
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{whitespace:?}");
+    }
+}
+
+#[tokio::test]
+async fn fts_operators_can_be_followed_by_a_line_break() {
+    crate::enable_tracing();
+
+    let (client, keyspace_name, index_name, _db, _hold) = setup_fts_and_wait(
+        [
+            (vec![CqlValue::Int(1)], "a quiet fox", 10),
+            (vec![CqlValue::Int(2)], "a loud fox", 10),
+        ],
+        2,
+    )
+    .await;
+
+    let (primary_keys, _) = client
+        .bm25(
+            &keyspace_name,
+            &index_name,
+            "fox AND\nquiet".into(),
+            NonZeroUsize::new(10).unwrap().into(),
+        )
+        .await;
+
+    assert_eq!(primary_keys[&"pk".into()], [1]);
 }
 
 #[tokio::test]

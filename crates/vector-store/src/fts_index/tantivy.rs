@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
  */
 
+use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::RwLock;
@@ -28,10 +29,12 @@ use tantivy::tokenizer::TextAnalyzer;
 use tantivy::tokenizer::WhitespaceTokenizer;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
+use tokio::sync::watch;
 use tracing::debug;
 use tracing::warn;
 
 use crate::Analyzer;
+use crate::Config;
 use crate::IndexKey;
 use crate::Limit;
 use crate::Positions;
@@ -58,14 +61,46 @@ use super::actor::FtsStats;
 use super::actor::FtsStatsR;
 use super::regex::check_regexes;
 
+/// Limits on the queries, taken from the configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QueryLimits {
+    /// In bytes.
+    max_length: NonZeroUsize,
+}
+
+impl QueryLimits {
+    /// The same number as the default of OpenSearch's `search.query.max_query_string_length`,
+    /// which counts characters.
+    const DEFAULT_MAX_LENGTH: NonZeroUsize = NonZeroUsize::new(32_000).unwrap();
+}
+
+impl From<&Config> for QueryLimits {
+    fn from(config: &Config) -> Self {
+        Self {
+            max_length: config
+                .fts_max_query_length
+                .unwrap_or(Self::DEFAULT_MAX_LENGTH),
+        }
+    }
+}
+
 pub(crate) struct TantivyIndexFactory {
+    config_rx: watch::Receiver<Arc<Config>>,
     worker: async_channel::Sender<Worker>,
     memory: mpsc::Sender<Memory>,
 }
 
 impl TantivyIndexFactory {
-    pub(crate) fn new(worker: async_channel::Sender<Worker>, memory: mpsc::Sender<Memory>) -> Self {
-        Self { worker, memory }
+    pub(crate) fn new(
+        config_rx: watch::Receiver<Arc<Config>>,
+        worker: async_channel::Sender<Worker>,
+        memory: mpsc::Sender<Memory>,
+    ) -> Self {
+        Self {
+            config_rx,
+            worker,
+            memory,
+        }
     }
 }
 
@@ -78,6 +113,7 @@ impl FtsIndexFactory for TantivyIndexFactory {
         new(
             index,
             table,
+            self.config_rx.clone(),
             self.worker.clone(),
             self.memory.clone(),
             COMMIT_INTERVAL,
@@ -160,6 +196,19 @@ fn text_options(tokenizer: &str, positions: Positions) -> TextOptions {
     TextOptions::default().set_indexing_options(indexing)
 }
 
+/// Some queries take time quadratic in their length to parse, so the length has to be bounded.
+fn check_query_length(query: &str, limits: &QueryLimits) -> anyhow::Result<()> {
+    let length = query.len();
+    let max_length = limits.max_length;
+    if length > max_length.get() {
+        return Err(QueryError(format!(
+            "fts: the query has {length} bytes, more than the maximum of {max_length}"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 fn make_query(
     index: &tantivy::Index,
     text_field: tantivy::schema::Field,
@@ -167,7 +216,11 @@ fn make_query(
 ) -> anyhow::Result<Box<dyn tantivy::query::Query>> {
     let mut query_parser = QueryParser::for_index(index, vec![text_field]);
     query_parser.allow_regexes();
-    query_grammar::parse_query(query_str)
+    // For every word, the parser first tries to read a field name, which ends at a space but not at
+    // other whitespace. Without spaces it would read the rest of the query for each word, which
+    // takes time quadratic in the length of the query. The replacement also applies inside a regex,
+    // where only a comment of the verbose mode, `(?x)`, needs its line break.
+    query_grammar::parse_query(&query_str.replace(['\t', '\r', '\n'], " "))
         .map_err(|_| QueryParserError::SyntaxError(query_str.to_string()))
         .and_then(|mut ast| {
             check_regexes(&ast)?;
@@ -353,6 +406,7 @@ fn handle_stats(index: &Index) -> FtsStatsR {
 pub(crate) fn new(
     index: FtsIndexConfiguration,
     table: Arc<RwLock<impl TableSearch + Send + Sync + 'static>>,
+    mut config_rx: watch::Receiver<Arc<Config>>,
     worker: async_channel::Sender<Worker>,
     memory: mpsc::Sender<Memory>,
     commit_interval: Duration,
@@ -361,7 +415,8 @@ pub(crate) fn new(
     let (tx, mut rx) = mpsc::channel::<FtsIndex>(perf::channel_size().into());
     tokio::spawn(async move {
         let key = index.key;
-        debug!("fts index actor starting for {key}");
+        let mut limits = QueryLimits::from(config_rx.borrow_and_update().as_ref());
+        debug!("fts index actor starting for {key} with {limits:?}");
         let mut indexes = Indexes::new(
             key.clone(),
             Arc::clone(&table),
@@ -375,6 +430,13 @@ pub(crate) fn new(
 
         loop {
             tokio::select! {
+                Ok(()) = config_rx.changed() => {
+                    let new_limits = QueryLimits::from(config_rx.borrow_and_update().as_ref());
+                    if limits != new_limits {
+                        limits = new_limits;
+                        debug!("fts index actor for {key} updated to {limits:?}");
+                    }
+                }
                 msg = rx.recv() => {
                     let Some(msg) = msg else {
                         break;
@@ -402,6 +464,10 @@ pub(crate) fn new(
                             limit,
                             tx,
                         } => {
+                            if let Err(err) = check_query_length(&query, &limits) {
+                                _ = tx.send(Err(err));
+                                continue;
+                            }
                             let Some(index) = indexes.get(&index_key) else {
                                 _ = tx.send(Ok((vec![], vec![])));
                                 continue;
@@ -426,6 +492,10 @@ pub(crate) fn new(
                             documents,
                             tx,
                         } => {
+                            if let Err(err) = check_query_length(&query, &limits) {
+                                _ = tx.send(Err(err));
+                                continue;
+                            }
                             let Some(index) = indexes.get(&index_key) else {
                                 _ = tx.send(Err(anyhow!("fts: missing index {index_key}")));
                                 continue;
@@ -505,6 +575,7 @@ mod tests {
                 ..make_configuration()
             },
             table,
+            watch::channel(Arc::new(Config::default())).1,
             worker::new(),
             memory,
             TEST_COMMIT_INTERVAL,
@@ -745,6 +816,7 @@ mod tests {
         let sender = new(
             make_configuration(),
             table,
+            watch::channel(Arc::new(Config::default())).1,
             worker::new(),
             memory,
             TEST_COMMIT_INTERVAL,
@@ -767,6 +839,7 @@ mod tests {
         let sender = new(
             make_configuration(),
             table,
+            watch::channel(Arc::new(Config::default())).1,
             worker::new(),
             memory,
             Duration::from_secs(3600),

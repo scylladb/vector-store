@@ -465,6 +465,16 @@ pub async fn load_config(env: impl Fn(&str) -> anyhow::Result<String>) -> anyhow
         })?);
     }
 
+    if let Ok(fts_max_query_length) = env("VECTOR_STORE_FTS_MAX_QUERY_LENGTH") {
+        let max_query_length = fts_max_query_length
+            .trim()
+            .parse::<NonZeroUsize>()
+            .map_err(|_| {
+                anyhow!("Unable to parse VECTOR_STORE_FTS_MAX_QUERY_LENGTH env (positive integer)")
+            })?;
+        config.fts_max_query_length = Some(max_query_length);
+    }
+
     config.alter_index_simulator = env("VECTOR_STORE_ALTER_INDEX_SIMULATOR")
         .unwrap_or("false".into())
         .trim()
@@ -954,6 +964,34 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("Unable to parse VECTOR_STORE_DISKANN_MAX_POINTS")
+        );
+    }
+
+    #[tokio::test]
+    async fn load_config_fts_max_query_length() {
+        let config = load_config(mock_env(HashMap::new())).await.unwrap();
+        assert_eq!(config.fts_max_query_length, None);
+
+        let env = mock_env(HashMap::from([(
+            "VECTOR_STORE_FTS_MAX_QUERY_LENGTH",
+            "1000".into(),
+        )]));
+        let config = load_config(env).await.unwrap();
+        assert_eq!(config.fts_max_query_length, NonZeroUsize::new(1000));
+    }
+
+    #[tokio::test]
+    async fn load_config_fts_max_query_length_zero_errors() {
+        let env = mock_env(HashMap::from([(
+            "VECTOR_STORE_FTS_MAX_QUERY_LENGTH",
+            "0".into(),
+        )]));
+
+        let err = load_config(env).await.unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("Unable to parse VECTOR_STORE_FTS_MAX_QUERY_LENGTH")
         );
     }
 
