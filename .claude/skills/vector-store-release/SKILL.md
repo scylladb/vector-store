@@ -344,10 +344,9 @@ Push only that tag, never `--tags`. For a patch on an older series, pass
    a few seconds to appear after publishing; list again until it does.
 2. Wait in the background, polling `gh run view <id> -R scylladb/vector-store --json status` once a
    minute until `waiting` or `completed`; do not rely on `gh run watch`'s exit status.
-   The run stops twice with the status `waiting`, until a reviewer of
-   the `release` environment approves the next jobs (docs/releasing.md,
-   "Approval"). Tell the user each time, with the run link and
-   the jobs that wait; do not approve them yourself.
+   The run stops twice with the status `waiting`, until a reviewer approves
+   the next jobs (docs/releasing.md, "Approval"). Tell the user each time,
+   with the run link and the jobs that wait; do not approve them yourself.
    Meanwhile, the notes can still be corrected until the `announce` job
    starts. It reads them when it runs, so a correction can change the Slack
    message: re-run `slack-preview.sh` on the corrected file into
