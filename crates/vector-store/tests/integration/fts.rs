@@ -14,6 +14,7 @@ use crate::db_basic::Table;
 use crate::wait_for;
 use httpapi::IndexNotReadyReason;
 use httpapi::IndexStatus;
+use httpapi::MAX_BM25_LIMIT;
 use httpclient::HttpClient;
 use reqwest::StatusCode;
 use scylla::cluster::metadata::ColumnType;
@@ -278,6 +279,30 @@ async fn fts_bm25_search_respects_limit() {
 
     assert_eq!(primary_keys.get(&"pk".into()).unwrap().len(), 2);
     assert_eq!(scores.len(), 2);
+}
+
+#[tokio::test]
+async fn fts_bm25_search_rejects_limit_over_the_maximum() {
+    crate::enable_tracing();
+
+    let (client, keyspace_name, index_name, _db, _hold) =
+        setup_fts_and_wait([(vec![CqlValue::Int(1)], "hello world", 10)], 1).await;
+
+    for (limit, expected) in [
+        (MAX_BM25_LIMIT, StatusCode::OK),
+        (MAX_BM25_LIMIT + 1, StatusCode::UNPROCESSABLE_ENTITY),
+        (usize::MAX, StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let response = client
+            .post_bm25(
+                &keyspace_name,
+                &index_name,
+                "hello".into(),
+                NonZeroUsize::new(limit).unwrap().into(),
+            )
+            .await;
+        assert_eq!(response.status(), expected, "limit {limit}");
+    }
 }
 
 #[tokio::test]
