@@ -49,10 +49,19 @@ deciding an ambiguous grouping or duplicate case.
     routine environments block with 403. The commands below use the REST
     equivalents. → [why](reference.md#helper-scripts)
 - **Jira:** the Atlassian MCP tools `searchJiraIssuesUsingJql`,
-  `getJiraIssue`, `createJiraIssue`, `addCommentToJiraIssue` and
-  `createIssueLink`. The prefix depends on how the connector is installed.
-  If they are deferred, load them with ToolSearch first.
-  - Always pass the cloudId above and `responseContentFormat: markdown`.
+  `getJiraIssue`, `createJiraIssue` and `addOrEditJiraIssueComment`. The
+  prefix depends on how the connector is installed. If they are deferred,
+  load them with ToolSearch first.
+  - Issue links have no tool of their own: call `executeWrite` with
+    `name: "createJiraIssueLink"`, the cloudId beside it, and
+    `inputs: {linkType: "Relates", inwardIssue: "VECTOR-<new>", outwardIssue: "VECTOR-<old>"}`.
+    `executeWrite` reaches every non-destructive Atlassian write; use it
+    for `createJiraIssueLink` and nothing else. If that name is refused,
+    `discover` may find only its replacement, an operation that links two
+    issues. Anything else, or no match, goes under **Needs a person**.
+    → [why](reference.md#security)
+  - Always pass the cloudId above, and `responseContentFormat: markdown`
+    on reads.
   - On searches, pass
     `fields: ["summary","status","customfield_11120","resolutiondate","updated"]`. The
     default fields include full descriptions and make the results huge.
@@ -346,7 +355,10 @@ If you cannot find the fix commit, treat the case as **Unsure**.
 
 Skip this step in `dry-run`, and print what would have been written instead.
 
-**Recurrence comment.** It matches the team's existing "Again in …"
+**Recurrence comment.** Post it with `addOrEditJiraIssueComment`, with
+`contentFormat: markdown` and no `commentId`: a `commentId` edits an
+existing comment, and the skill only adds. Correct a mistake with a
+follow-up comment. It matches the team's existing "Again in …"
 comments:
 
 ````markdown
@@ -362,10 +374,11 @@ _— daily-ci-triage_
 
 **New issue.** Call `createJiraIssue` with:
 
-- `projectKey: VECTOR`, `issueTypeName: Bug`
-- `assignee_account_id` from the configuration table
-- `contentFormat: markdown`
-- `additional_fields: {"customfield_11120": [{"id": "12527"}], "labels": ["ai-assisted"], "priority": {"name": "P1|P2|P3"}}`.
+- `projectKey: VECTOR`, `issueType: Bug`
+- `assignee: {"id": "<account id from the configuration table>"}`
+- `contentFormat: markdown`, with the template below as `description`
+- `labels: ["ai-assisted"]`, `priority: "P1|P2|P3"`
+- `fields: [{"id": "customfield_11120", "value": [{"id": "12527"}]}]`.
   Problem Symptom `ci stability` is what marks the issue as a CI failure.
   Say "intermittent" in the summary or History section when it is; there
   is no field or label for that. → [why](reference.md#problem-symptom)
@@ -418,16 +431,18 @@ _Filed by the daily-ci-triage skill._
 
 **After creating an issue:**
 
-1. Add a `Relates` link to each related issue with `createIssueLink`.
+1. Add a `Relates` link to each related issue with `createJiraIssueLink`
+   (see Tools).
 2. Mention the person from the configuration table, so that Jira notifies
-   him. Post a comment with `addCommentToJiraIssue` and `contentFormat: adf`,
-   because only an ADF `mention` node is a real mention; plain "@Paweł" in
-   markdown is just text. → [why](reference.md#mentions)
-   ```json
-   {"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [
-     {"type": "mention", "attrs": {"id": "712020:f0bf3081-cac4-4b74-b0f8-056bed4b3818", "text": "@Paweł Pery"}},
-     {"type": "text", "text": " new Daily CI failure filed by daily-ci-triage: <one-line symptom>."}]}]}
+   him. Post a comment with `addOrEditJiraIssueComment` (no `commentId`)
+   and `contentFormat: html`, because only a mention node is a real
+   mention; plain "@Paweł" in markdown is just text.
+   → [why](reference.md#mentions)
+   ```html
+   <p><span data-type="mention" data-user-id="712020:f0bf3081-cac4-4b74-b0f8-056bed4b3818">@Paweł Pery</span> new Daily CI failure filed by daily-ci-triage: <one-line symptom>.</p>
    ```
+   Check the echoed body: `appliedContentFormat` must be `html` and the
+   body must still hold the mention `span`.
    If the comment fails, list "mention Paweł Pery on VECTOR-N" under **Needs
    a person** in the report.
 

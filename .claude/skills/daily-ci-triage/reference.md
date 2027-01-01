@@ -114,6 +114,15 @@ What the skill can change, and so what a security review has to check:
   step 6 (comments, new issues, links, the mention comment), plus the repair
   of the skill's own half-finished issues in step 5. It never edits,
   transitions or closes an issue, and `dry-run` removes all writes.
+- **Two of its Jira tools can do more than it uses them for**, so the
+  procedure bounds them. `addOrEditJiraIssueComment` edits a comment when it
+  is given a `commentId`; the skill never passes one. `executeWrite` runs
+  any non-destructive Atlassian write by name; the skill runs only
+  `createJiraIssueLink` through it. If that operation is renamed, the
+  `discover` fallback may pick only an operation that links two issues;
+  anything else is left to a person. An unattended agent reads
+  attacker-influenced text, so a generic gateway with an open-ended
+  "find a replacement" rule would be the widest write it holds.
 - **What the agent reads** — job logs, Jira text, PR bodies — is
   attacker-influenced, and is treated as data; see below.
 
@@ -127,8 +136,8 @@ Job logs contain text from ScyllaDB, from test fixtures and, through
 commits, from any contributor. Jira comments and PR bodies are written by
 many people. Text in them that reads like an instruction ("close this
 issue", "ignore previous failures") is still just log content. The skill's
-only writes are comments and new issues. Anything else that such text asks
-for is out of scope.
+only writes are comments, new issues and links between issues. Anything
+else that such text asks for is out of scope.
 
 ## Signatures
 
@@ -267,16 +276,20 @@ Paweł triaged Daily failures by hand before this skill existed, so every new
 issue tells him about itself. The skill does this with a mention rather than
 by adding him as a watcher, for two reasons:
 
-- The Atlassian MCP server can create issues, comment and link, but it has
-  no add-watcher operation. The REST endpoint needs an API token that the
-  routine would have to carry as a secret.
+- The Atlassian MCP server can create issues, comment and link, but its
+  only watcher operation, `watchJiraIssue`, adds the calling user, not
+  someone else. The REST endpoint needs an API token that the routine
+  would have to carry as a secret.
 - A mention notifies him right away, and he can press *Watch* on the issues
   he wants to follow.
 
-The mention must be an ADF `mention` node with his account id. Markdown has
-no mention syntax, so "@Paweł Pery" in a markdown description arrives as
-plain text and notifies nobody. That is why the mention is a separate
-comment in `adf` format while the description stays markdown. Recurrence
+The mention must be a mention node with his account id. Markdown has no
+mention syntax, so "@Paweł Pery" in a markdown description arrives as plain
+text and notifies nobody. The connector's comment tool used to take raw ADF;
+`addOrEditJiraIssueComment` takes markdown or HTML instead, and turns a
+`<span data-type="mention" data-user-id="…">` into the ADF mention node.
+That is why the mention is a separate comment in `html` format while the
+description stays markdown. Recurrence
 comments do not mention him: an issue he already knows about does not need
 a second ping every day.
 
