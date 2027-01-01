@@ -59,13 +59,13 @@ deciding an ambiguous grouping or duplicate case.
 - **Helpers** in this directory, run from the repo root and always invoked
   by that path (`.claude/skills/daily-ci-triage/<script>`); the directory is
   not on `PATH`. Redirect their output to files and read the files. Run each
-  one in its own call, in the background when it may be slow: `history.sh`
-  with 30 runs exceeds the 120 s tool timeout, and chaining it with other
-  helpers loses their output too.
+  one in its own call: chaining helpers in one call loses their output.
   → [why](reference.md#helper-scripts)
   - `extract-failures.sh <run-id> <out-dir>`: failure summary of one run.
   - `history.sh <job-name-regex> [runs]`: pass/fail per run for matching
-    jobs.
+    jobs. Always prefix it with `HISTORY_CACHE=<W>/history-cache`: the
+    calls of one triage cover overlapping runs, and a cached run costs
+    nothing. 30 runs take about 15–30 s cold and about 1 s from the cache.
   - `run-inputs.sh <run-id>`: the vector-store SHA and scylla-nightly
     digest, version and commit a run tested. Works on green runs too.
 - **Work directory:** `W=<scratchpad or $TMPDIR>/daily-ci-triage/<today>`.
@@ -189,7 +189,7 @@ This is an *initial* investigation. Gather evidence and form a hypothesis;
 do not write a fix. Spend effort in proportion: a one-off timeout gets less
 than a new deterministic failure.
 
-1. **History.** Run `.claude/skills/daily-ci-triage/history.sh '<regex>' <N> > <W>/hist-<group>.txt` and
+1. **History.** Run `HISTORY_CACHE=<W>/history-cache .claude/skills/daily-ci-triage/history.sh '<regex>' <N> > <W>/hist-<group>.txt` and
    read the file.
    - The regex is matched against the full job name, such as
      `daily-run-validator-tests (vector_search_validator::reconnect, ubuntu-latest) / run-validator-tests`.
@@ -464,7 +464,7 @@ For each open CI issue:
    `validator: <testcase>::<test>` and `validator test <testcase>::…`.
    Map it to a history regex: `'\((vector_search_validator::)?<testcase>[,:]'`, adding the old
    name when the testcase was renamed (see step 4.1).
-2. Run `DIGESTS=0 .claude/skills/daily-ci-triage/history.sh '<regex from step 1>' 30 > <W>/hist-VECTOR-<n>.txt`
+2. Run `HISTORY_CACHE=<W>/history-cache DIGESTS=0 .claude/skills/daily-ci-triage/history.sh '<regex from step 1>' 30 > <W>/hist-VECTOR-<n>.txt`
    and read the file.
 3. Report the issue according to its history:
 
