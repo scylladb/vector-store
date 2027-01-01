@@ -53,8 +53,8 @@ names no test. The script keeps the span-trace frames from our own crates in
 `run-inputs.sh` exists because bisecting needs the Scylla version of the
 *green* run, and `extract-failures.sh` never looks at green runs.
 
-`gh` emits ANSI colour both as real ESC bytes and as literal `^[[…m` text, so
-the script strips both. A dedicated tool such as `ansi2txt` would handle
+Job logs carry ANSI colour both as real ESC bytes and as literal `^[[…m`
+text, so the script strips both. A dedicated tool such as `ansi2txt` would handle
 only the first form, and it is not installed by default on a routine's
 runner, so a two-pattern `sed` stays. Job names changed format in mid-September, from
 `daily-validator-tests (fts, ubuntu-latest)` to
@@ -85,6 +85,18 @@ cold, 1.4 s from the cache, with identical output. The jobs are paged by
 hand against `total_count`, because `--paginate` can stop after the first
 page.
 
+`extract-failures.sh` and `run-inputs.sh` moved to the same endpoints and
+fetch the run alongside its jobs: about 4 s a call instead of 6–7 s, with
+the same output on four runs from 2026-10-29 to 2027-01-01, except that the
+first line of each cleaned log no longer keeps the byte-order mark and
+timestamp it used to. The larger
+saving is per log, 0.5 s instead of 1.6 s, which matters on a day when
+a whole testcase group fails. `extract-failures.sh` used to ask for
+`--log-failed` and fall back to `--log`. That saved nothing: `gh` labels
+every line of these logs `UNKNOWN STEP`, so both returned the whole log. The
+REST log is the same text without `gh`'s `<job>\t<step>\t` prefix, plus
+a byte-order mark on its first line, which the script drops.
+
 Redirect the output to files and read the files. Some terminal wrappers
 filter or collapse command output. One printed a blank line for empty
 output, so `git log A..B | wc -l` returned 1 when nothing had changed. That
@@ -102,11 +114,11 @@ commit through `gh api repos/…/pulls/<n>`.
 
 What the skill can change, and so what a security review has to check:
 
-- **The helper scripts** only read. They make read-only `gh run list`,
-  `gh run view` and `gh api` GET calls, and write files only under the
-  directory they are given (`extract-failures.sh` its output directory,
-  `history.sh` its `HISTORY_CACHE`, or else a temporary directory it
-  removes on exit). Each script states this in its header. No script uses
+- **The helper scripts** only read. They make read-only `gh run list` and
+  `gh api` GET calls, and write files only under the directory they are
+  given (`extract-failures.sh` its output directory, `history.sh` its
+  `HISTORY_CACHE`), or else in a temporary file or directory that they
+  remove on exit. Each script states this in its header. No script uses
   `curl`, `eval`, `sh -c`, `xargs` or any credential, so checking the claim
   is a `grep` over three short files.
 - **The procedure** runs read-only `git`, `gh run` and `gh api` (compare,

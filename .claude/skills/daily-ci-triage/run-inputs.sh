@@ -8,7 +8,8 @@
 # usage: run-inputs.sh <run-id>
 #
 # Env: REPO (default scylladb/vector-store).
-# Side effects: read-only `gh run view` calls; writes nothing.
+# Side effects: read-only `gh api` GET calls; writes only a temporary file
+# that it removes on exit.
 # Output: one line of "key=value" pairs; "-" means the run has no such value,
 # "?" means it could not be fetched (a warning says why, on stderr).
 
@@ -21,12 +22,40 @@ set -euo pipefail
 run_id=$1
 repo=${REPO:-scylladb/vector-store}
 
-run=$(gh run view "$run_id" -R "$repo" --json createdAt,event,headSha,conclusion,jobs)
+# The run and its jobs, in the shape `gh run view --json` gave them. REST
+# is faster than `gh run view`, and the jobs are paged by hand against
+# total_count because `--paginate` can stop after the first page.
+# The run itself is fetched alongside the jobs, through a temporary file
+# that is removed on exit.
+meta=$(mktemp)
+trap 'rm -f "$meta"' EXIT
+gh api "repos/$repo/actions/runs/$run_id" \
+    --jq '{createdAt: .created_at, event, headSha: .head_sha, conclusion: (.conclusion // "")}' \
+    >"$meta" </dev/null &
+meta_pid=$!
+jobs='[]'
+page=1
+pages=1
+while ((page <= pages)); do
+    resp=$(gh api "repos/$repo/actions/runs/$run_id/jobs?per_page=100&page=$page" \
+        --jq '{total: .total_count, jobs: [.jobs[] | {databaseId: .id, name, conclusion: (.conclusion // "")}]}')
+    total=$(jq .total <<<"$resp")
+    pages=$(((total + 99) / 100))
+    jobs=$(jq -c --argjson more "$(jq -c .jobs <<<"$resp")" '. + $more' <<<"$jobs")
+    page=$((page + 1))
+done
+if [[ $(jq length <<<"$jobs") != "$total" ]]; then
+    echo "error: run $run_id: got $(jq length <<<"$jobs") of $total jobs" >&2
+    exit 1
+fi
+wait "$meta_pid" || { echo "error: run $run_id: could not fetch the run" >&2; exit 1; }
+run=$(jq -c --argjson jobs "$jobs" '. + {jobs: $jobs}' "$meta")
 
 # job_log <job-id>: the whole log in a variable, so grep -m1 cannot SIGPIPE gh
-# and a fetch failure is told apart from a missing value.
+# and a fetch failure is told apart from a missing value. ~0.5 s a log,
+# against ~1.6 s for `gh run view --job --log`.
 job_log() {
-    gh run view -R "$repo" --job "$1" --log </dev/null 2>/dev/null
+    gh api "repos/$repo/actions/jobs/$1/logs" </dev/null 2>/dev/null
 }
 
 digest=-
