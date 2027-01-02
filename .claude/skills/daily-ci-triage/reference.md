@@ -85,6 +85,16 @@ cold, 1.4 s from the cache, with identical output. The jobs are paged by
 hand against `total_count`, because `--paginate` can stop after the first
 page.
 
+`history.sh` ends its output with a `# end: <n> runs` line. On 2027-01-02
+a triage read the redirected output of a 30-run history that was still
+running in the background and found 2 rows: the two newest, both red, for
+a testcase that in fact had 28 green runs behind them. Nothing in the file
+told a partial history from a short one. The script now prints every row
+only after all runs are fetched, which narrows that window, but a read
+during the printing or after a kill (a tool timeout) still sees a
+plausible, truncated table. The end line makes a complete file
+recognisable; a file without it is never evidence.
+
 `extract-failures.sh` and `run-inputs.sh` moved to the same endpoints and
 fetch the run alongside its jobs: about 4 s a call instead of 6–7 s, with
 the same output on four runs from 2026-10-29 to 2027-01-01, except that the

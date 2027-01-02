@@ -200,6 +200,10 @@ than a new deterministic failure.
 
 1. **History.** Run `HISTORY_CACHE=<W>/history-cache .claude/skills/daily-ci-triage/history.sh '<regex>' <N> > <W>/hist-<group>.txt` and
    read the file.
+   - The file must end with a `# end: <n> runs` line. Without it the
+     history is incomplete, not short: the script is still running or
+     was killed. Wait for it, or run it again; never read rows from such
+     a file. → [why](reference.md#helper-scripts)
    - The regex is matched against the full job name, such as
      `daily-run-validator-tests (vector_search_validator::reconnect, ubuntu-latest) / run-validator-tests`.
      Use `'\((vector_search_validator::)?reconnect[,:]'` for one testcase, or `'alternator::'`
@@ -480,7 +484,7 @@ For each open CI issue:
    Map it to a history regex: `'\((vector_search_validator::)?<testcase>[,:]'`, adding the old
    name when the testcase was renamed (see step 4.1).
 2. Run `HISTORY_CACHE=<W>/history-cache DIGESTS=0 .claude/skills/daily-ci-triage/history.sh '<regex from step 1>' 30 > <W>/hist-VECTOR-<n>.txt`
-   and read the file.
+   and read the file once it ends with its `# end:` line (step 4.1).
 3. Report the issue according to its history:
 
 | History | Report as |

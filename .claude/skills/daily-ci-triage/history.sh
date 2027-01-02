@@ -36,8 +36,9 @@
 # conclusion; `saved` says whether the run promoted its digest to
 # valid-scylla-nightly-digest (which PR CI then tests against). `digest` is
 # "-" when the run has none and "?" when its log could not be fetched. A run
-# whose jobs could not be fetched prints ERR in `matched`. Warnings go to
-# stderr.
+# whose jobs could not be fetched prints ERR in `matched`. The last line is
+# `# end: <n> runs`; output without it is incomplete (the script is still
+# running, or it was killed), not a short history. Warnings go to stderr.
 #
 # Rows are per job, not per failure signature: a red row says the job
 # failed, not why. Confirm the signature of the boundary runs with
@@ -138,8 +139,10 @@ wait
 
 printf 'run_id\tcreated\tevent\tsha\tdigest\tmatched\tskipped\tcancelled\trun\tsaved\tfailed_jobs\n'
 matched_any=0
+rows=0
 while IFS=$'\t' read -r run_id created event sha conclusion attempt; do
     [[ -n $run_id ]] || continue
+    rows=$((rows + 1))
     key=$run_id-$attempt
     if [[ ! -s $dir/$key.jobs ]]; then
         echo "warn: run $run_id: could not fetch jobs" >&2
@@ -173,3 +176,6 @@ done <<<"$list"
 if ((matched_any == 0)); then
     echo "warn: no job matched '$pattern' in any run; check the regex against the job names" >&2
 fi
+# Last, so that a reader of a redirected file can tell a finished history from
+# one still being written or cut off by a kill.
+printf '# end: %d runs\n' "$rows"
