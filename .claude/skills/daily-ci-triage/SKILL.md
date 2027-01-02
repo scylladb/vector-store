@@ -202,8 +202,10 @@ than a new deterministic failure.
    read the file.
    - The file must end with a `# end: <n> runs` line. Without it the
      history is incomplete, not short: the script is still running or
-     was killed. Wait for it, or run it again; never read rows from such
-     a file. → [why](reference.md#helper-scripts)
+     was killed. Wait for it to finish, or stop it before running it
+     again: a second run into the same file while the first still writes
+     can interleave the two and still end with the line. Never read rows
+     from such a file. → [why](reference.md#helper-scripts)
    - The regex is matched against the full job name, such as
      `daily-run-validator-tests (vector_search_validator::reconnect, ubuntu-latest) / run-validator-tests`.
      Use `'\((vector_search_validator::)?reconnect[,:]'` for one testcase, or `'alternator::'`
