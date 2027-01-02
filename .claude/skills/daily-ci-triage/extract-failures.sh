@@ -8,8 +8,9 @@
 # usage: extract-failures.sh <run-id> [out-dir]
 #
 # Env: REPO (default scylladb/vector-store). Needs gh and jq.
-# Side effects: read-only `gh run view` calls; writes and deletes only under
-# <out-dir> (it recreates <out-dir>/jobs on every run).
+# Side effects: read-only `gh api` GET calls; writes and deletes only under
+# <out-dir> (it recreates <out-dir>/jobs and removes the previous results
+# on every run).
 # Writes <out-dir>/summary.json (per failed job: failing tests, panics, errors,
 # log tail), <out-dir>/overview.txt (one line per failed job) and the cleaned
 # logs under <out-dir>/logs/; prints the two file paths. A log that could not
@@ -28,8 +29,12 @@ run_id=$1
 [[ $run_id =~ ^[0-9]+$ ]] || usage
 repo=${REPO:-scylladb/vector-store}
 out=${2:-${TMPDIR:-/tmp}/daily-ci-triage/$run_id}
+# A previous invocation's results are removed first, so a failed fetch
+# cannot leave them to be read as this run's.
 rm -rf "$out/jobs"
+rm -f "$out/run.json" "$out/jobs.json" "$out/summary.json" "$out/overview.txt"
 mkdir -p "$out/logs" "$out/jobs"
+trap 'rm -f "$out/run.meta.json" "$out/run.jobs.json" "$out/run.page.json"' EXIT
 
 warn() {
     echo "warn: $*" >&2
@@ -40,36 +45,64 @@ grep_allow_empty() {
     grep "$@" || [[ $? -eq 1 ]]
 }
 
-# `gh run view --log` prefixes each line with "<job>\t<step>\t<timestamp> " and
-# carries ANSI colours both as real ESC bytes and as literal "^[[..m" text.
+# The job log starts with a UTF-8 byte-order mark, prefixes each line with
+# "<timestamp> " and carries ANSI colours both as real ESC bytes and as
+# literal "^[[..m" text.
 clean_log() {
-    cut -f3- |
+    sed -E $'1s/^\xef\xbb\xbf//' |
         sed -E 's/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z ?//' |
         sed -E $'s/\x1b\\[[0-9;]*m//g; s/\\^\\[\\[[0-9;]*m//g'
 }
 
-# fetch_log <job-id> <--log|--log-failed> <file>: the raw log goes to a file
-# first, so a fetch failure is visible and no reader can SIGPIPE gh.
+# fetch_log <job-id> <file>: the raw log goes to a file first, so a fetch
+# failure is visible and no reader can SIGPIPE gh. The REST endpoint takes
+# ~0.5 s against ~1.6 s for `gh run view --job --log`. `--log-failed` saved
+# nothing: gh labels every line of these logs "UNKNOWN STEP", so it returned
+# the whole log anyway.
 fetch_log() {
     local err
-    if ! err=$(gh run view -R "$repo" --job "$1" "$2" 2>&1 >"$3.raw" </dev/null); then
-        warn "job $1: gh run view $2 failed: ${err//$'\n'/ }"
-        rm -f "$3.raw"
+    if ! err=$(gh api "repos/$repo/actions/jobs/$1/logs" 2>&1 >"$2.raw" </dev/null); then
+        warn "job $1: fetching the log failed: ${err//$'\n'/ }"
+        rm -f "$2.raw"
         return 1
     fi
-    clean_log <"$3.raw" >"$3"
-    rm -f "$3.raw"
+    clean_log <"$2.raw" >"$2"
+    rm -f "$2.raw"
 }
 
-gh run view "$run_id" -R "$repo" \
-    --json databaseId,url,createdAt,updatedAt,headSha,headBranch,event,conclusion,status,jobs \
-    >"$out/run.json"
+# The run and its jobs, in the shape `gh run view --json` gave them. The
+# jobs are paged by hand against total_count: `--paginate` can stop after
+# the first page.
+# The run itself is fetched alongside the first page of jobs.
+gh api "repos/$repo/actions/runs/$run_id" \
+    --jq '{databaseId: .id, url: .html_url, createdAt: .created_at, updatedAt: .updated_at,
+           headSha: .head_sha, headBranch: .head_branch, event, conclusion: (.conclusion // ""), status}' \
+    >"$out/run.meta.json" </dev/null &
+meta_pid=$!
+: >"$out/run.jobs.json"
+page=1
+pages=1
+while ((page <= pages)); do
+    gh api "repos/$repo/actions/runs/$run_id/jobs?per_page=100&page=$page" >"$out/run.page.json"
+    total=$(jq .total_count "$out/run.page.json")
+    pages=$(((total + 99) / 100))
+    jq -c '.jobs[] | {databaseId: .id, name, url: .html_url, conclusion: (.conclusion // ""), status}' \
+        "$out/run.page.json" >>"$out/run.jobs.json"
+    page=$((page + 1))
+done
+wait "$meta_pid" || { echo "error: run $run_id: could not fetch the run" >&2; exit 1; }
+jq -s --slurpfile meta "$out/run.meta.json" '$meta[0] + {jobs: .}' "$out/run.jobs.json" >"$out/run.json"
+jobs_got=$(jq '.jobs | length' "$out/run.json")
+if ((jobs_got != total)); then
+    echo "error: run $run_id: got $jobs_got of $total jobs" >&2
+    exit 1
+fi
 
 # The digest job prints the scylla-nightly digest this run tested against.
 # Optional: without it, bisecting falls back to the Scylla version banner.
 digest=""
 digest_job=$(jq -r '[.jobs[] | select(.name | test("get-scylla-nightly-digest"))][0].databaseId // empty' "$out/run.json")
-if [[ -n $digest_job ]] && fetch_log "$digest_job" --log "$out/logs/digest.log"; then
+if [[ -n $digest_job ]] && fetch_log "$digest_job" "$out/logs/digest.log"; then
     digest=$(grep_allow_empty -oE 'sha256:[0-9a-f]{64}' "$out/logs/digest.log" | tail -n1)
 fi
 
@@ -81,12 +114,8 @@ normalize_ips() {
 
 while IFS=$'\t' read -r job_id job_name job_url conclusion; do
     log="$out/logs/$job_id.log"
-    # --log-failed is empty for jobs that never reached a step (cancelled,
-    # runner lost); fall back to the full log.
     log_fetch=ok
-    if ! fetch_log "$job_id" --log-failed "$log" || [[ ! -s $log ]]; then
-        fetch_log "$job_id" --log "$log" || { log_fetch=failed; : >"$log"; }
-    fi
+    fetch_log "$job_id" "$log" || { log_fetch=failed; : >"$log"; }
     log_lines=$(wc -l <"$log")
 
     # "daily-run-validator-tests (vector_search_validator::alternator::put_item, ubuntu-24.04-arm) / ...",

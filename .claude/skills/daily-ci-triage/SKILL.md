@@ -49,23 +49,32 @@ deciding an ambiguous grouping or duplicate case.
     routine environments block with 403. The commands below use the REST
     equivalents. → [why](reference.md#helper-scripts)
 - **Jira:** the Atlassian MCP tools `searchJiraIssuesUsingJql`,
-  `getJiraIssue`, `createJiraIssue`, `addCommentToJiraIssue` and
-  `createIssueLink`. The prefix depends on how the connector is installed.
-  If they are deferred, load them with ToolSearch first.
-  - Always pass the cloudId above and `responseContentFormat: markdown`.
+  `getJiraIssue`, `createJiraIssue` and `addOrEditJiraIssueComment`. The
+  prefix depends on how the connector is installed. If they are deferred,
+  load them with ToolSearch first.
+  - Issue links have no tool of their own: call `executeWrite` with
+    `name: "createJiraIssueLink"`, the cloudId beside it, and
+    `inputs: {linkType: "Relates", inwardIssue: "VECTOR-<new>", outwardIssue: "VECTOR-<old>"}`.
+    `executeWrite` reaches every non-destructive Atlassian write; use it
+    for `createJiraIssueLink` and nothing else. If that name is refused,
+    `discover` may find only its replacement, an operation that links two
+    issues. Anything else, or no match, goes under **Needs a person**.
+    → [why](reference.md#security)
+  - Always pass the cloudId above, and `responseContentFormat: markdown`
+    on reads.
   - On searches, pass
     `fields: ["summary","status","customfield_11120","resolutiondate","updated"]`. The
     default fields include full descriptions and make the results huge.
 - **Helpers** in this directory, run from the repo root and always invoked
   by that path (`.claude/skills/daily-ci-triage/<script>`); the directory is
   not on `PATH`. Redirect their output to files and read the files. Run each
-  one in its own call, in the background when it may be slow: `history.sh`
-  with 30 runs exceeds the 120 s tool timeout, and chaining it with other
-  helpers loses their output too.
+  one in its own call: chaining helpers in one call loses their output.
   → [why](reference.md#helper-scripts)
   - `extract-failures.sh <run-id> <out-dir>`: failure summary of one run.
   - `history.sh <job-name-regex> [runs]`: pass/fail per run for matching
-    jobs.
+    jobs. Always prefix it with `HISTORY_CACHE=<W>/history-cache`: the
+    calls of one triage cover overlapping runs, and a cached run costs
+    nothing. 30 runs take about 15–30 s cold and about 1 s from the cache.
   - `run-inputs.sh <run-id>`: the vector-store SHA and scylla-nightly
     digest, version and commit a run tested. Works on green runs too.
 - **Work directory:** `W=<scratchpad or $TMPDIR>/daily-ci-triage/<today>`.
@@ -189,8 +198,14 @@ This is an *initial* investigation. Gather evidence and form a hypothesis;
 do not write a fix. Spend effort in proportion: a one-off timeout gets less
 than a new deterministic failure.
 
-1. **History.** Run `.claude/skills/daily-ci-triage/history.sh '<regex>' <N> > <W>/hist-<group>.txt` and
+1. **History.** Run `HISTORY_CACHE=<W>/history-cache .claude/skills/daily-ci-triage/history.sh '<regex>' <N> > <W>/hist-<group>.txt` and
    read the file.
+   - The file must end with a `# end: <n> runs` line. Without it the
+     history is incomplete, not short: the script is still running or
+     was killed. Wait for it to finish, or stop it before running it
+     again: a second run into the same file while the first still writes
+     can interleave the two and still end with the line. Never read rows
+     from such a file. → [why](reference.md#helper-scripts)
    - The regex is matched against the full job name, such as
      `daily-run-validator-tests (vector_search_validator::reconnect, ubuntu-latest) / run-validator-tests`.
      Use `'\((vector_search_validator::)?reconnect[,:]'` for one testcase, or `'alternator::'`
@@ -346,7 +361,10 @@ If you cannot find the fix commit, treat the case as **Unsure**.
 
 Skip this step in `dry-run`, and print what would have been written instead.
 
-**Recurrence comment.** It matches the team's existing "Again in …"
+**Recurrence comment.** Post it with `addOrEditJiraIssueComment`, with
+`contentFormat: markdown` and no `commentId`: a `commentId` edits an
+existing comment, and the skill only adds. Correct a mistake with a
+follow-up comment. It matches the team's existing "Again in …"
 comments:
 
 ````markdown
@@ -362,10 +380,11 @@ _— daily-ci-triage_
 
 **New issue.** Call `createJiraIssue` with:
 
-- `projectKey: VECTOR`, `issueTypeName: Bug`
-- `assignee_account_id` from the configuration table
-- `contentFormat: markdown`
-- `additional_fields: {"customfield_11120": [{"id": "12527"}], "labels": ["ai-assisted"], "priority": {"name": "P1|P2|P3"}}`.
+- `projectKey: VECTOR`, `issueType: Bug`
+- `assignee: {"id": "<account id from the configuration table>"}`
+- `contentFormat: markdown`, with the template below as `description`
+- `labels: ["ai-assisted"]`, `priority: "P1|P2|P3"`
+- `fields: [{"id": "customfield_11120", "value": [{"id": "12527"}]}]`.
   Problem Symptom `ci stability` is what marks the issue as a CI failure.
   Say "intermittent" in the summary or History section when it is; there
   is no field or label for that. → [why](reference.md#problem-symptom)
@@ -418,16 +437,18 @@ _Filed by the daily-ci-triage skill._
 
 **After creating an issue:**
 
-1. Add a `Relates` link to each related issue with `createIssueLink`.
+1. Add a `Relates` link to each related issue with `createJiraIssueLink`
+   (see Tools).
 2. Mention the person from the configuration table, so that Jira notifies
-   him. Post a comment with `addCommentToJiraIssue` and `contentFormat: adf`,
-   because only an ADF `mention` node is a real mention; plain "@Paweł" in
-   markdown is just text. → [why](reference.md#mentions)
-   ```json
-   {"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [
-     {"type": "mention", "attrs": {"id": "712020:f0bf3081-cac4-4b74-b0f8-056bed4b3818", "text": "@Paweł Pery"}},
-     {"type": "text", "text": " new Daily CI failure filed by daily-ci-triage: <one-line symptom>."}]}]}
+   him. Post a comment with `addOrEditJiraIssueComment` (no `commentId`)
+   and `contentFormat: html`, because only a mention node is a real
+   mention; plain "@Paweł" in markdown is just text.
+   → [why](reference.md#mentions)
+   ```html
+   <p><span data-type="mention" data-user-id="712020:f0bf3081-cac4-4b74-b0f8-056bed4b3818">@Paweł Pery</span> new Daily CI failure filed by daily-ci-triage: <one-line symptom>.</p>
    ```
+   Check the echoed body: `appliedContentFormat` must be `html` and the
+   body must still hold the mention `span`.
    If the comment fails, list "mention Paweł Pery on VECTOR-N" under **Needs
    a person** in the report.
 
@@ -464,8 +485,8 @@ For each open CI issue:
    `validator: <testcase>::<test>` and `validator test <testcase>::…`.
    Map it to a history regex: `'\((vector_search_validator::)?<testcase>[,:]'`, adding the old
    name when the testcase was renamed (see step 4.1).
-2. Run `DIGESTS=0 .claude/skills/daily-ci-triage/history.sh '<regex from step 1>' 30 > <W>/hist-VECTOR-<n>.txt`
-   and read the file.
+2. Run `HISTORY_CACHE=<W>/history-cache DIGESTS=0 .claude/skills/daily-ci-triage/history.sh '<regex from step 1>' 30 > <W>/hist-VECTOR-<n>.txt`
+   and read the file once it ends with its `# end:` line (step 4.1).
 3. Report the issue according to its history:
 
 | History | Report as |
